@@ -23,9 +23,9 @@ func TestFilterAdmissionRules(t *testing.T) {
 	}
 
 	tests := []struct {
-		name     string
-		input    []armotypes.RuntimeRule
-		wantIDs  []string
+		name    string
+		input   []armotypes.RuntimeRule
+		wantIDs []string
 	}{
 		{
 			name: "keeps enabled rule with admission expression",

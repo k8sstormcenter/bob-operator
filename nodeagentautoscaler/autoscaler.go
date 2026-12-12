@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/k8sstormcenter/sbob-go/conventions"
 	"sort"
 	"sync"
 	"time"
@@ -27,12 +28,9 @@ import (
 )
 
 const (
-	// ManagedByLabel is the label used to identify DaemonSets managed by the autoscaler
-	ManagedByLabel = "kubescape.io/managed-by"
-	// ManagedByValue is the value for the managed-by label
-	ManagedByValue = "operator-autoscaler"
-	// NodeGroupLabel is the label used to identify which node group a DaemonSet targets
-	NodeGroupLabelKey = "kubescape.io/node-group"
+	ManagedByLabel    = "app.kubernetes.io/managed-by"
+	ManagedByValue    = "operator-autoscaler"
+	NodeGroupLabelKey = conventions.LabelNodeGroup
 
 	// ArgoCD annotations to prevent pruning of operator-managed resources
 	ArgoCDCompareOptionsAnnotation = "argocd.argoproj.io/compare-options"
