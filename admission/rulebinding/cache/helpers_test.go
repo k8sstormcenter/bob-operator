@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"github.com/kubescape/operator/admission/rulesgvr"
 	"testing"
 
 	typesv1 "github.com/kubescape/node-agent/pkg/rulebindingmanager/types/v1"
@@ -45,7 +46,7 @@ func TestResourcesToWatch(t *testing.T) {
 			assert.Equal(t, 1, len(result))
 
 			rbResource := result[0]
-			assert.Equal(t, typesv1.RuleBindingAlertGvr, rbResource.GroupVersionResource())
+			assert.Equal(t, rulesgvr.RuleBindings, rbResource.GroupVersionResource())
 			assert.Equal(t, metav1.ListOptions{}, rbResource.ListOptions())
 		})
 	}

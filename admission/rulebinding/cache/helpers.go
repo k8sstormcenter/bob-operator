@@ -4,6 +4,7 @@ import (
 	typesv1 "github.com/kubescape/node-agent/pkg/rulebindingmanager/types/v1"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/node-agent/pkg/watcher"
+	"github.com/kubescape/operator/admission/rulesgvr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -62,7 +63,7 @@ func resourcesToWatch() []watcher.WatchResource {
 	var w []watcher.WatchResource
 
 	// add rule binding
-	rb := watcher.NewWatchResource(typesv1.RuleBindingAlertGvr, metav1.ListOptions{})
+	rb := watcher.NewWatchResource(rulesgvr.RuleBindings, metav1.ListOptions{})
 	w = append(w, rb)
 
 	return w

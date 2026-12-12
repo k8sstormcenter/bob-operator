@@ -3,12 +3,12 @@ package ruleswatcher
 import (
 	"context"
 	"encoding/json"
+	"github.com/kubescape/operator/admission/rulesgvr"
 
 	armotypes "github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/k8sclient"
-	typesv1 "github.com/kubescape/node-agent/pkg/rulemanager/types/v1"
 	"github.com/kubescape/node-agent/pkg/watcher"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -44,7 +44,7 @@ func NewRulesWatcher(k8sClient k8sclient.K8sClientInterface, ruleSyncer RuleSync
 		ruleSyncer:     ruleSyncer,
 		cacheRefresher: cacheRefresher,
 		watchResources: []watcher.WatchResource{
-			watcher.NewWatchResource(typesv1.RuleGvr, metav1.ListOptions{}),
+			watcher.NewWatchResource(rulesgvr.Rules, metav1.ListOptions{}),
 		},
 	}
 }
@@ -72,7 +72,7 @@ func (w *RulesWatcher) DeleteHandler(ctx context.Context, _ runtime.Object) {
 // syncAllRules lists all Rules CRDs, extracts k8s-admission rules, and syncs
 // them to the RuleSyncer.
 func (w *RulesWatcher) syncAllRules(ctx context.Context) {
-	list, err := w.k8sClient.GetDynamicClient().Resource(typesv1.RuleGvr).List(ctx, metav1.ListOptions{})
+	list, err := w.k8sClient.GetDynamicClient().Resource(rulesgvr.Rules).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		logger.L().Error("failed to list Rules CRDs", helpers.Error(err))
 		return
