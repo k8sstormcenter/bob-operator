@@ -331,7 +331,7 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetConfigName("config")
 	viper.SetConfigType("json")
 
-	viper.SetDefault("namespace", "kubescape")
+	viper.SetDefault("namespace", "honey")
 	viper.SetDefault("port", "4002")
 	viper.SetDefault("cleanupDelay", 10*time.Minute)
 	viper.SetDefault("workerConcurrency", 3)
@@ -359,7 +359,7 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("nodeAgentAutoscaler.maxResources.memory", "4Gi")
 	viper.SetDefault("nodeAgentAutoscaler.reconcileInterval", 5*time.Minute)
 	viper.SetDefault("nodeAgentAutoscaler.templatePath", "/etc/templates/daemonset-template.yaml")
-	viper.SetDefault("nodeAgentAutoscaler.operatorDeploymentName", "operator")
+	viper.SetDefault("nodeAgentAutoscaler.operatorDeploymentName", "bob-operator")
 	viper.SetDefault("nodeAgentAutoscaler.goMemLimitPercentage", 0.8)
 	viper.SetDefault("nodeAgentAutoscaler.seLinuxType", "spc_t")
 	viper.SetDefault("nodeAgentAutoscaler.bottlerocketAutoDetect", true)

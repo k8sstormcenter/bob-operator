@@ -145,7 +145,7 @@ func TestLoadConfig(t *testing.T) {
 					},
 					ReconcileInterval:      5 * time.Minute,
 					TemplatePath:           "/etc/templates/daemonset-template.yaml",
-					OperatorDeploymentName: "operator",
+					OperatorDeploymentName: "bob-operator",
 					GoMemLimitPercentage:   0.8,
 					SELinuxType:            "spc_t",
 					BottlerocketAutoDetect: true,

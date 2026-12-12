@@ -180,7 +180,7 @@ func main() {
 		// Get operator deployment name from config, fall back to "operator" if empty
 		operatorDeploymentName := autoscalerConfig.OperatorDeploymentName
 		if operatorDeploymentName == "" {
-			operatorDeploymentName = "operator"
+			operatorDeploymentName = "bob-operator"
 		}
 		autoscaler, err := nodeagentautoscaler.NewAutoscaler(
 			k8sApi.KubernetesClient,
