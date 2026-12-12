@@ -72,8 +72,8 @@ All managed DaemonSets are tagged with:
 
 ```yaml
 labels:
-  kubescape.io/managed-by: operator-autoscaler   # Identifies autoscaler ownership
-  kubescape.io/node-group: <label-value>          # The node group this targets
+  app.kubernetes.io/managed-by: operator-autoscaler   # Identifies autoscaler ownership
+  sbob/node-group: <label-value>          # The node group this targets
 annotations:
   argocd.argoproj.io/compare-options: IgnoreExtraneous  # GitOps compatibility
   argocd.argoproj.io/sync-options: Prune=false
@@ -117,13 +117,13 @@ that legitimately carries `<groupingLabel>=<defaultNodeGroup>` forms its own
 normal (nodeSelector-targeted) group and is never merged into the affinity-based
 default group.
 
-> **Edge case — shared `kubescape.io/node-group` value.** In the unlikely event a
+> **Edge case — shared `sbob/node-group` value.** In the unlikely event a
 > node is *labelled* `<groupingLabel>=<defaultNodeGroup>` while other nodes lack
 > the label, the real group and the synthetic default group both render their
-> `kubescape.io/node-group` selector value as `<defaultNodeGroup>`, so the two
+> `sbob/node-group` selector value as `<defaultNodeGroup>`, so the two
 > DaemonSets share a pod selector. This is safe in practice — their node targeting
 > is mutually exclusive (label-present vs. absent) and `ownerReferences` prevent
-> pod adoption across them — but `kubectl get pods -l kubescape.io/node-group=…`
+> pod adoption across them — but `kubectl get pods -l sbob/node-group=…`
 > will list both groups' pods together.
 
 ### AWS Bottlerocket auto-detection
@@ -444,7 +444,7 @@ kubectl logs -n kubescape -l app=operator | grep -i autoscaler
 ### List managed DaemonSets
 
 ```bash
-kubectl get ds -n kubescape -l kubescape.io/managed-by=operator-autoscaler
+kubectl get ds -n kubescape -l app.kubernetes.io/managed-by=operator-autoscaler
 ```
 
 ### Verify template is loaded

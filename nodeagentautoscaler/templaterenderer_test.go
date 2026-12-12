@@ -76,18 +76,18 @@ metadata:
   name: "{{ .Name }}"
   namespace: kubescape
   labels:
-    kubescape.io/managed-by: operator-autoscaler
-    kubescape.io/node-group: "{{ .NodeGroupLabel }}"
+    app.kubernetes.io/managed-by: operator-autoscaler
+    sbob/node-group: "{{ .NodeGroupLabel }}"
 spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: node-agent
-      kubescape.io/node-group: "{{ .NodeGroupLabel }}"
+      sbob/node-group: "{{ .NodeGroupLabel }}"
   template:
     metadata:
       labels:
         app.kubernetes.io/name: node-agent
-        kubescape.io/node-group: "{{ .NodeGroupLabel }}"
+        sbob/node-group: "{{ .NodeGroupLabel }}"
     spec:
       containers:
       - name: node-agent
@@ -149,8 +149,8 @@ spec:
 	// Verify
 	assert.Equal(t, "node-agent-m5-large", ds.Name)
 	assert.Equal(t, "kubescape", ds.Namespace)
-	assert.Equal(t, "operator-autoscaler", ds.Labels["kubescape.io/managed-by"])
-	assert.Equal(t, "m5.large", ds.Labels["kubescape.io/node-group"])
+	assert.Equal(t, "operator-autoscaler", ds.Labels["app.kubernetes.io/managed-by"])
+	assert.Equal(t, "m5.large", ds.Labels["sbob/node-group"])
 
 	// Verify node selector
 	assert.Equal(t, "linux", ds.Spec.Template.Spec.NodeSelector["kubernetes.io/os"])
@@ -174,7 +174,7 @@ metadata:
   name: "{{ .Name }}"
   namespace: kubescape
   labels:
-    kubescape.io/node-group: "{{ .NodeGroupLabel }}"
+    sbob/node-group: "{{ .NodeGroupLabel }}"
 spec:
   selector:
     matchLabels:

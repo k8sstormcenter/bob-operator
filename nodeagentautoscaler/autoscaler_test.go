@@ -634,8 +634,8 @@ metadata:
   name: "{{ .Name }}"
   namespace: kubescape
   labels:
-    kubescape.io/managed-by: operator-autoscaler
-    kubescape.io/node-group: "{{ .NodeGroupLabel }}"
+    app.kubernetes.io/managed-by: operator-autoscaler
+    sbob/node-group: "{{ .NodeGroupLabel }}"
 spec:
   selector:
     matchLabels:
