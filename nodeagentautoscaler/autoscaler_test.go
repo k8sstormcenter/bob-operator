@@ -708,18 +708,18 @@ metadata:
   name: "{{ .Name }}"
   namespace: kubescape
   labels:
-    kubescape.io/managed-by: operator-autoscaler
-    kubescape.io/node-group: "{{ .NodeGroupLabel }}"
+    app.kubernetes.io/managed-by: operator-autoscaler
+    sbob/node-group: "{{ .NodeGroupLabel }}"
 spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: node-agent
-      kubescape.io/node-group: "{{ .NodeGroupLabel }}"
+      sbob/node-group: "{{ .NodeGroupLabel }}"
   template:
     metadata:
       labels:
         app.kubernetes.io/name: node-agent
-        kubescape.io/node-group: "{{ .NodeGroupLabel }}"
+        sbob/node-group: "{{ .NodeGroupLabel }}"
     spec:
       containers:
       - name: node-agent
