@@ -208,6 +208,7 @@ require (
 	github.com/jmespath/go-jmespath v0.4.0 // indirect
 	github.com/josharian/intern v1.0.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
+	github.com/k8sstormcenter/sbob-go v0.9.1 // indirect
 	github.com/klauspost/compress v1.18.4 // indirect
 	github.com/kubescape/kubescape/v3 v3.0.4 // indirect
 	github.com/kubescape/rbac-utils v0.0.21-0.20230806101615-07e36f555520 // indirect

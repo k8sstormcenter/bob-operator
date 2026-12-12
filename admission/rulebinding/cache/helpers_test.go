@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	typesv1 "github.com/kubescape/node-agent/pkg/rulebindingmanager/types/v1"
+	"github.com/kubescape/operator/admission/rulesgvr"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,7 +27,7 @@ func TestResourcesToWatch(t *testing.T) {
 			assert.Equal(t, 1, len(result))
 
 			rbResource := result[0]
-			assert.Equal(t, typesv1.RuleBindingAlertGvr, rbResource.GroupVersionResource())
+			assert.Equal(t, rulesgvr.RuleBindings, rbResource.GroupVersionResource())
 			assert.Equal(t, metav1.ListOptions{}, rbResource.ListOptions())
 		})
 	}
