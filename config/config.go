@@ -158,6 +158,16 @@ type Config struct {
 	SkipProfilesWithoutInstances  bool                           `mapstructure:"skipProfilesWithoutInstances"`
 	NodeAgentAutoscaler           NodeAgentAutoscalerConfig      `mapstructure:"nodeAgentAutoscaler"`
 	SBOMExport                    SBOMExportConfig               `mapstructure:"sbomExport"`
+	SPOController                 SPOControllerConfig            `mapstructure:"spoController"`
+}
+
+// SPOControllerConfig configures the in-cluster Security Profiles Operator
+// AppArmor and SELinux profile staging and attachment reconciliation loop.
+type SPOControllerConfig struct {
+	Enabled           bool          `json:"enabled" mapstructure:"enabled"`
+	ReconcileInterval time.Duration `json:"reconcileInterval" mapstructure:"reconcileInterval"`
+	GCGracePeriod     time.Duration `json:"gcGracePeriod" mapstructure:"gcGracePeriod"`
+	SPOVersion        string        `json:"spoVersion" mapstructure:"spoVersion"`
 }
 
 // SBOMExportConfig configures the export of node SBOMs to Dependency-Track,
@@ -231,6 +241,7 @@ type IConfig interface {
 	SkipProfilesWithoutInstances() bool
 	RulesUpdateEnabled() bool
 	NodeAgentAutoscalerConfig() NodeAgentAutoscalerConfig
+	SPOControllerConfig() SPOControllerConfig
 	// DefaultFrameworks returns install-time posture frameworks from clusterData.
 	// Empty means callers should keep their legacy fallback (e.g. "all" or the native trio).
 	DefaultFrameworks() []string
@@ -449,6 +460,10 @@ func (c *OperatorConfig) NodeAgentAutoscalerConfig() NodeAgentAutoscalerConfig {
 	return c.serviceConfig.NodeAgentAutoscaler
 }
 
+func (c *OperatorConfig) SPOControllerConfig() SPOControllerConfig {
+	return c.serviceConfig.SPOController
+}
+
 // LoadConfig reads config.json from path over the defaults set here.
 func LoadConfig(path string) (Config, error) {
 	viper.AddConfigPath(path)
@@ -504,6 +519,11 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.name", "{{ .Cluster }}/{{ .Namespace }}")
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.version", "current")
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.create", true)
+
+	viper.SetDefault("spoController.enabled", true)
+	viper.SetDefault("spoController.reconcileInterval", 15*time.Second)
+	viper.SetDefault("spoController.gcGracePeriod", 10*time.Minute)
+	viper.SetDefault("spoController.spoVersion", "")
 
 	viper.AutomaticEnv()
 
