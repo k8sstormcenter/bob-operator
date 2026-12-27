@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,16 +93,19 @@ type AttachmentSpec struct {
 	Mode                 string
 	LocalhostProfile     string
 	ExpectedSpecChecksum string
+	ExpectedImageDigest  string
 }
 
 type AttachmentOutcome struct {
-	Namespace      string `json:"namespace"`
-	Name           string `json:"name"`
-	Phase          string `json:"phase"`
-	AppliedMode    string `json:"appliedMode,omitempty"`
-	AppliedProfile string `json:"appliedProfile,omitempty"`
-	Patched        bool   `json:"patched"`
-	Message        string `json:"message,omitempty"`
+	Namespace            string `json:"namespace"`
+	Name                 string `json:"name"`
+	Phase                string `json:"phase"`
+	AppliedMode          string `json:"appliedMode,omitempty"`
+	AppliedProfile       string `json:"appliedProfile,omitempty"`
+	VerifiedImageDigest  string `json:"verifiedImageDigest,omitempty"`
+	VerifiedSpecChecksum string `json:"verifiedSpecChecksum,omitempty"`
+	Patched              bool   `json:"patched"`
+	Message              string `json:"message,omitempty"`
 }
 
 type TickResult struct {
@@ -200,8 +204,14 @@ func (c *Controller) Step(ctx context.Context) (TickResult, error) {
 		return c.skipNamespace != nil && c.skipNamespace(ns)
 	}
 
+	var nodeStatuses []unstructured.Unstructured
+	if nsList, nErr := c.dyn.Resource(NodeStatusGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); nErr == nil && nsList != nil {
+		nodeStatuses = nsList.Items
+	}
+
+	rpCache := map[string]*sbob.RuntimeProfile{}
 	keepProfiles := map[string]bool{}
-	staged, stageErrs, err := c.stageBoundWorkloads(ctx, hasAA, hasSel, isExcluded, keepProfiles)
+	staged, stageErrs, err := c.stageBoundWorkloads(ctx, hasAA, hasSel, nodeStatuses, isExcluded, keepProfiles, rpCache)
 	if err != nil {
 		return TickResult{SPOAvailable: true}, err
 	}
@@ -216,17 +226,13 @@ func (c *Controller) Step(ctx context.Context) (TickResult, error) {
 	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
 		return out, fmt.Errorf("listing AppArmorAttachments: %w", err)
 	}
-	var nodeStatuses []unstructured.Unstructured
 	if attList != nil && len(attList.Items) > 0 {
-		if nsList, nErr := c.dyn.Resource(NodeStatusGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); nErr == nil && nsList != nil {
-			nodeStatuses = nsList.Items
-		}
 		for i := range attList.Items {
 			item := &attList.Items[i]
 			if sp, _, _ := unstructured.NestedString(item.Object, "spec", "localhostProfile"); sp != "" {
 				keepProfiles[sp] = true
 			}
-			res, recErr := c.reconcileAttachment(ctx, item, hasAA, hasSel, nodeStatuses, isExcluded)
+			res, recErr := c.reconcileAttachment(ctx, item, hasAA, hasSel, nodeStatuses, isExcluded, rpCache)
 			if recErr != nil {
 				out.ReconcileErrors = append(out.ReconcileErrors, fmt.Sprintf("%s/%s: %v", item.GetNamespace(), item.GetName(), recErr))
 				out.Attachments = append(out.Attachments, AttachmentOutcome{
@@ -241,11 +247,13 @@ func (c *Controller) Step(ctx context.Context) (TickResult, error) {
 		}
 	}
 
-	deleted, gcErr := c.cleanupUnusedProfiles(ctx, hasAA, hasSel, keepProfiles)
-	if gcErr != nil {
-		return out, gcErr
+	if len(out.StageErrors) == 0 {
+		deleted, gcErr := c.cleanupUnusedProfiles(ctx, hasAA, hasSel, keepProfiles)
+		if gcErr != nil {
+			return out, gcErr
+		}
+		out.ProfilesDeleted = deleted
 	}
-	out.ProfilesDeleted = deleted
 	return out, nil
 }
 
@@ -270,14 +278,16 @@ type boundWorkload struct {
 func (c *Controller) stageBoundWorkloads(
 	ctx context.Context,
 	hasAA, hasSel bool,
+	nodeStatuses []unstructured.Unstructured,
 	isExcluded func(string) bool,
 	keepProfiles map[string]bool,
+	rpCache map[string]*sbob.RuntimeProfile,
 ) (int, []string, error) {
 	workloads, podsByNS, profilesByNS, err := c.discoverCandidateWorkloads(ctx, isExcluded)
 	if err != nil {
 		return 0, nil, err
 	}
-	readyNodes := c.listReadyNodeLSMs(ctx)
+	readyNodes := c.listReadyNodeLSMs(ctx, nodeStatuses)
 	staged := 0
 	var stageErrs []string
 	for _, wl := range workloads {
@@ -295,7 +305,7 @@ func (c *Controller) stageBoundWorkloads(
 		}
 		wlStaged := false
 		for _, ct := range wl.template.Spec.Containers {
-			id, err := c.stageContainer(ctx, wl, ct, bindVal, profilesByNS[wl.ns], wlAA, wlSel)
+			id, err := c.stageContainer(ctx, wl, ct, bindVal, profilesByNS[wl.ns], wlAA, wlSel, rpCache)
 			if err != nil {
 				stageErrs = append(stageErrs, fmt.Sprintf("%s/%s/%s (%s): %v", wl.ns, wl.kind, wl.name, ct.Name, err))
 				continue
@@ -320,26 +330,71 @@ func (c *Controller) stageBoundWorkloads(
 }
 
 type nodeLSMInfo struct {
-	lsm    string
-	labels map[string]string
+	lsm           string
+	labels        map[string]string
+	unschedulable bool
 }
 
-func (c *Controller) listReadyNodeLSMs(ctx context.Context) map[string]nodeLSMInfo {
+func (c *Controller) listReadyNodeLSMs(ctx context.Context, nodeStatuses []unstructured.Unstructured) map[string]nodeLSMInfo {
 	nodes, err := c.k8s.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil || nodes == nil || len(nodes.Items) == 0 {
 		return nil
 	}
+	statusLSM := buildNodeStatusLSMMap(nodeStatuses)
 	out := make(map[string]nodeLSMInfo, len(nodes.Items))
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
-		if n.Spec.Unschedulable || !isNodeReady(n) {
+		if !isNodeReady(n) {
 			continue
 		}
-		lsm := detectNodeLSM(n)
+		lsm := detectNodeLSM(n, statusLSM)
 		if lsm == "" {
 			continue
 		}
-		out[n.Name] = nodeLSMInfo{lsm: lsm, labels: n.Labels}
+		out[n.Name] = nodeLSMInfo{
+			lsm:           lsm,
+			labels:        n.Labels,
+			unschedulable: n.Spec.Unschedulable,
+		}
+	}
+	return out
+}
+
+func buildNodeStatusLSMMap(nodeStatuses []unstructured.Unstructured) map[string]string {
+	if len(nodeStatuses) == 0 {
+		return nil
+	}
+	var aaNodes, selNodes map[string]bool
+	for i := range nodeStatuses {
+		ns := &nodeStatuses[i]
+		nodeName, _, _ := unstructured.NestedString(ns.Object, "spec", "nodeName")
+		if nodeName == "" {
+			continue
+		}
+		pid := strings.TrimSpace(ns.GetLabels()["spo.x-k8s.io/profile-id"])
+		switch {
+		case strings.HasPrefix(pid, "SelinuxProfile-"), strings.HasPrefix(pid, "RawSelinuxProfile-"):
+			if selNodes == nil {
+				selNodes = map[string]bool{}
+			}
+			selNodes[nodeName] = true
+		case strings.HasPrefix(pid, "AppArmorProfile-"):
+			if aaNodes == nil {
+				aaNodes = map[string]bool{}
+			}
+			aaNodes[nodeName] = true
+		}
+	}
+	out := map[string]string{}
+	for n := range selNodes {
+		if !aaNodes[n] {
+			out[n] = "selinux"
+		}
+	}
+	for n := range aaNodes {
+		if !selNodes[n] {
+			out[n] = "apparmor"
+		}
 	}
 	return out
 }
@@ -356,7 +411,7 @@ func isNodeReady(n *corev1.Node) bool {
 	return true
 }
 
-func detectNodeLSM(n *corev1.Node) string {
+func detectNodeLSM(n *corev1.Node, statusLSM map[string]string) string {
 	for _, k := range []string{"lsm", "security.sbob/lsm"} {
 		switch strings.ToLower(strings.TrimSpace(n.Labels[k])) {
 		case "apparmor":
@@ -364,6 +419,17 @@ func detectNodeLSM(n *corev1.Node) string {
 		case "selinux":
 			return "selinux"
 		}
+	}
+	enableSel := strings.EqualFold(strings.TrimSpace(n.Labels["security.profiles-operator.x-k8s.io/enable-selinux"]), "true")
+	enableAA := strings.EqualFold(strings.TrimSpace(n.Labels["security.profiles-operator.x-k8s.io/enable-apparmor"]), "true")
+	if enableSel && !enableAA {
+		return "selinux"
+	}
+	if enableAA && !enableSel {
+		return "apparmor"
+	}
+	if observed := statusLSM[n.Name]; observed != "" {
+		return observed
 	}
 	osImg := strings.ToLower(n.Status.NodeInfo.OSImage)
 	for _, selSub := range []string{"rocky", "red hat", "rhel", "almalinux", "centos", "fedora", "bottlerocket", "coreos", "oracle linux", "amazon linux"} {
@@ -402,6 +468,9 @@ func resolveWorkloadLSMs(wl boundWorkload, nsPods []corev1.Pod, readyNodes map[s
 	if !matchedPod {
 		sel := wl.template.Spec.NodeSelector
 		for _, info := range readyNodes {
+			if info.unschedulable {
+				continue
+			}
 			match := true
 			for k, v := range sel {
 				if info.labels[k] != v {
@@ -570,7 +639,31 @@ func isUserAuthored(rp *sbob.RuntimeProfile) bool {
 	return strings.EqualFold(strings.TrimSpace(rp.Metadata.Annotations[conventions.AnnotationManagedBy]), conventions.ValueManagedByUser)
 }
 
-func resolveContainerProfile(wl boundWorkload, ctName, bindVal string, nsProfiles []*sbob.RuntimeProfile) (*sbob.RuntimeProfile, *sbob.RuntimeProfile, string, error) {
+func (c *Controller) hydrateRuntimeProfile(ctx context.Context, ns string, rp *sbob.RuntimeProfile, rpCache map[string]*sbob.RuntimeProfile) (*sbob.RuntimeProfile, error) {
+	if rp == nil || c.dyn == nil {
+		return rp, nil
+	}
+	cacheKey := ns + "/" + rp.Metadata.Name
+	if rpCache != nil {
+		if cached, ok := rpCache[cacheKey]; ok {
+			return cached, nil
+		}
+	}
+	fullObj, err := c.dyn.Resource(RuntimeProfileGVR).Namespace(ns).Get(ctx, rp.Metadata.Name, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("getting RuntimeProfile %s/%s: %w", ns, rp.Metadata.Name, err)
+	}
+	parsed, err := parseRuntimeProfileUnstructured(fullObj)
+	if err != nil {
+		return nil, err
+	}
+	if rpCache != nil {
+		rpCache[cacheKey] = parsed
+	}
+	return parsed, nil
+}
+
+func (c *Controller) resolveContainerProfile(ctx context.Context, wl boundWorkload, ctName, bindVal string, nsProfiles []*sbob.RuntimeProfile, rpCache map[string]*sbob.RuntimeProfile) (*sbob.RuntimeProfile, *sbob.RuntimeProfile, string, error) {
 	profName := bindVal + "-" + ctName
 	byName := make(map[string]*sbob.RuntimeProfile, len(nsProfiles))
 	for _, rp := range nsProfiles {
@@ -583,12 +676,20 @@ func resolveContainerProfile(wl boundWorkload, ctName, bindVal string, nsProfile
 		if !isUserAuthored(direct) {
 			return nil, nil, "", fmt.Errorf("bound RuntimeProfile %s/%s lacks %s=%s", wl.ns, profName, conventions.AnnotationManagedBy, conventions.ValueManagedByUser)
 		}
-		base = direct
+		hydrated, err := c.hydrateRuntimeProfile(ctx, wl.ns, direct, rpCache)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		base = hydrated
 	} else if bare, ok := byName[bindVal]; ok {
 		if !isUserAuthored(bare) {
 			return nil, nil, "", fmt.Errorf("bound RuntimeProfile %s/%s lacks %s=%s", wl.ns, bindVal, conventions.AnnotationManagedBy, conventions.ValueManagedByUser)
 		}
-		base = bare
+		hydrated, err := c.hydrateRuntimeProfile(ctx, wl.ns, bare, rpCache)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		base = hydrated
 		sourceName = bindVal
 	} else {
 		var frags []*sbob.RuntimeProfile
@@ -603,7 +704,11 @@ func resolveContainerProfile(wl boundWorkload, ctName, bindVal string, nsProfile
 			if item.Metadata.Labels[conventions.LabelFragmentClass] == conventions.ValueFragmentClassBase {
 				hasBase = true
 			}
-			frags = append(frags, item)
+			hydrated, err := c.hydrateRuntimeProfile(ctx, wl.ns, item, rpCache)
+			if err != nil {
+				return nil, nil, "", err
+			}
+			frags = append(frags, hydrated)
 		}
 		if len(frags) == 0 {
 			return nil, nil, "", fmt.Errorf("bound RuntimeProfile %s/%s not found", wl.ns, profName)
@@ -617,9 +722,13 @@ func resolveContainerProfile(wl boundWorkload, ctName, bindVal string, nsProfile
 	uiOverlayName := wl.name + "-" + ctName + "-lsm-overlay"
 	var subtractOverlay *sbob.RuntimeProfile
 	if ov, ok := byName[uiOverlayName]; ok && isUserAuthored(ov) {
-		merged := mergeRuntimeFragments([]*sbob.RuntimeProfile{base, ov}, sourceName, wl.ns)
+		hydratedOv, err := c.hydrateRuntimeProfile(ctx, wl.ns, ov, rpCache)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		merged := mergeRuntimeFragments([]*sbob.RuntimeProfile{base, hydratedOv}, sourceName, wl.ns)
 		base = merged
-		subtractOverlay = ov
+		subtractOverlay = hydratedOv
 	}
 	return base, subtractOverlay, sourceName, nil
 }
@@ -702,6 +811,7 @@ func parseRuntimeProfileUnstructured(u *unstructured.Unstructured) (*sbob.Runtim
 				Files []struct {
 					Path string `json:"path"`
 				} `json:"files"`
+				Ports []string `json:"ports"`
 			} `json:"subtract"`
 		} `json:"spec"`
 	}
@@ -725,21 +835,51 @@ func parseRuntimeProfileUnstructured(u *unstructured.Unstructured) (*sbob.Runtim
 			rp.Spec.Opens = append(rp.Spec.Opens, sbob.OpenCall{Path: f.Path, Flags: flags})
 		}
 		for _, pStr := range uiOverlay.Spec.Ports {
-			if p, ok := parsePortSpec(pStr); ok {
+			if p, dir, ok := parseOverlayPortSpec(pStr); ok {
 				portNum := p.Number
 				proto := strings.ToUpper(p.Protocol)
-				rp.Spec.Ingress = append(rp.Spec.Ingress, sbob.NetworkNeighbor{
+				nn := sbob.NetworkNeighbor{
 					Ports: []sbob.NetworkPort{{Protocol: proto, Port: &portNum}},
-				})
+				}
+				if dir == "connect" {
+					rp.Spec.Egress = append(rp.Spec.Egress, nn)
+				} else {
+					rp.Spec.Ingress = append(rp.Spec.Ingress, nn)
+				}
 			}
 		}
-		if uiOverlay.Spec.Subtract != nil && len(uiOverlay.Spec.Subtract.Files) > 0 {
-			if rp.Spec.Subtract == nil {
-				rp.Spec.Subtract = &sbob.Subtract{}
+		if uiOverlay.Spec.Subtract != nil {
+			if len(uiOverlay.Spec.Subtract.Files) > 0 {
+				if rp.Spec.Subtract == nil {
+					rp.Spec.Subtract = &sbob.Subtract{}
+				}
+				for _, sf := range uiOverlay.Spec.Subtract.Files {
+					if sf.Path != "" {
+						rp.Spec.Subtract.Opens = append(rp.Spec.Subtract.Opens, sbob.OpenCall{Path: sf.Path})
+					}
+				}
 			}
-			for _, sf := range uiOverlay.Spec.Subtract.Files {
-				if sf.Path != "" {
-					rp.Spec.Subtract.Opens = append(rp.Spec.Subtract.Opens, sbob.OpenCall{Path: sf.Path})
+			if len(uiOverlay.Spec.Subtract.Ports) > 0 {
+				if rp.Spec.Subtract == nil {
+					rp.Spec.Subtract = &sbob.Subtract{}
+				}
+				for _, pStr := range uiOverlay.Spec.Subtract.Ports {
+					if p, dir, ok := parseOverlayPortSpec(pStr); ok {
+						portNum := p.Number
+						proto := strings.ToUpper(p.Protocol)
+						nn := sbob.NetworkNeighbor{
+							Ports: []sbob.NetworkPort{{Protocol: proto, Port: &portNum}},
+						}
+						switch dir {
+						case "connect":
+							rp.Spec.Subtract.Egress = append(rp.Spec.Subtract.Egress, nn)
+						case "listen":
+							rp.Spec.Subtract.Ingress = append(rp.Spec.Subtract.Ingress, nn)
+						default:
+							rp.Spec.Subtract.Ingress = append(rp.Spec.Subtract.Ingress, nn)
+							rp.Spec.Subtract.Egress = append(rp.Spec.Subtract.Egress, nn)
+						}
+					}
 				}
 			}
 		}
@@ -748,19 +888,34 @@ func parseRuntimeProfileUnstructured(u *unstructured.Unstructured) (*sbob.Runtim
 }
 
 func parsePortSpec(raw string) (Port, bool) {
-	proto, numStr, ok := strings.Cut(strings.TrimSpace(raw), "/")
-	if !ok {
-		return Port{}, false
+	p, _, ok := parseOverlayPortSpec(raw)
+	return p, ok
+}
+
+func parseOverlayPortSpec(raw string) (Port, string, bool) {
+	s := strings.TrimSpace(raw)
+	if proto, numStr, ok := strings.Cut(s, "/"); ok {
+		n, err := strconv.Atoi(strings.TrimSpace(numStr))
+		if err != nil || n <= 0 || n > 65535 {
+			return Port{}, "", false
+		}
+		p := strings.ToLower(strings.TrimSpace(proto))
+		if p != "tcp" && p != "udp" {
+			return Port{}, "", false
+		}
+		return Port{Protocol: p, Number: int32(n)}, "", true
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(numStr))
-	if err != nil || n <= 0 || n > 65535 {
-		return Port{}, false
+	fields := strings.Fields(s)
+	if len(fields) == 3 {
+		p := strings.ToLower(fields[0])
+		dir := strings.ToLower(fields[1])
+		numStr := strings.TrimPrefix(fields[2], ":")
+		n, err := strconv.Atoi(numStr)
+		if err == nil && n > 0 && n <= 65535 && (p == "tcp" || p == "udp") && (dir == "listen" || dir == "connect") {
+			return Port{Protocol: p, Number: int32(n)}, dir, true
+		}
 	}
-	p := strings.ToLower(strings.TrimSpace(proto))
-	if p != "tcp" && p != "udp" {
-		return Port{}, false
-	}
-	return Port{Protocol: p, Number: int32(n)}, true
+	return Port{}, "", false
 }
 
 func (c *Controller) stageContainer(
@@ -770,8 +925,9 @@ func (c *Controller) stageContainer(
 	bindVal string,
 	nsProfiles []*sbob.RuntimeProfile,
 	hasAA, hasSel bool,
+	rpCache map[string]*sbob.RuntimeProfile,
 ) (ProfileIdentity, error) {
-	rp, subOverlay, sourceName, err := resolveContainerProfile(wl, ct.Name, bindVal, nsProfiles)
+	rp, subOverlay, sourceName, err := c.resolveContainerProfile(ctx, wl, ct.Name, bindVal, nsProfiles, rpCache)
 	if err != nil {
 		return ProfileIdentity{}, err
 	}
@@ -829,16 +985,26 @@ func (c *Controller) ensureAppArmorCR(ctx context.Context, m *Model, id ProfileI
 }
 
 func (c *Controller) ensureSELinuxCR(ctx context.Context, m *Model, id ProfileIdentity, crName string, complain bool) error {
-	existing, err := c.dyn.Resource(SELinuxProfileGVR).Get(ctx, crName, metav1.GetOptions{})
-	if err == nil {
-		return CheckProfileCollision(id.Target, crName, existing.GetAnnotations())
-	}
-	if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("getting SelinuxProfile %s: %w", crName, err)
-	}
 	desired, err := BuildSELinuxUnstructured(m, id, crName, complain)
 	if err != nil {
 		return err
+	}
+	existing, err := c.dyn.Resource(SELinuxProfileGVR).Get(ctx, crName, metav1.GetOptions{})
+	if err == nil {
+		if cErr := CheckProfileCollision(id.Target, crName, existing.GetAnnotations()); cErr != nil {
+			return cErr
+		}
+		if !reflect.DeepEqual(existing.Object["spec"], desired.Object["spec"]) {
+			cp := existing.DeepCopy()
+			cp.Object["spec"] = desired.Object["spec"]
+			cp.SetAnnotations(desired.GetAnnotations())
+			_, uErr := c.dyn.Resource(SELinuxProfileGVR).Update(ctx, cp, metav1.UpdateOptions{})
+			return uErr
+		}
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("getting SelinuxProfile %s: %w", crName, err)
 	}
 	_, err = c.dyn.Resource(SELinuxProfileGVR).Create(ctx, desired, metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
@@ -853,6 +1019,7 @@ func (c *Controller) reconcileAttachment(
 	hasAA, hasSel bool,
 	nodeStatuses []unstructured.Unstructured,
 	isExcluded func(string) bool,
+	rpCache map[string]*sbob.RuntimeProfile,
 ) (AttachmentOutcome, error) {
 	ns := obj.GetNamespace()
 	name := obj.GetName()
@@ -865,7 +1032,7 @@ func (c *Controller) reconcileAttachment(
 		out := blockedOutcome(ns, name, vErr.Error())
 		return out, c.writeAttachmentStatus(ctx, obj, out)
 	}
-	out, err := c.applyValidatedAttachment(ctx, ns, name, spec, hasAA, hasSel, nodeStatuses)
+	out, err := c.applyValidatedAttachment(ctx, obj, ns, name, spec, hasAA, hasSel, nodeStatuses, rpCache)
 	if err != nil {
 		return out, err
 	}
@@ -879,6 +1046,7 @@ func parseAttachmentSpec(obj *unstructured.Unstructured) (AttachmentSpec, error)
 	rawMode, _, _ := unstructured.NestedString(obj.Object, "spec", "mode")
 	prof, _, _ := unstructured.NestedString(obj.Object, "spec", "localhostProfile")
 	sum, _, _ := unstructured.NestedString(obj.Object, "spec", "expectedSpecChecksum")
+	rawDigest, _, _ := unstructured.NestedString(obj.Object, "spec", "expectedImageDigest")
 	canonKind, err := canonicalWorkloadKind(kind)
 	if err != nil {
 		return AttachmentSpec{}, err
@@ -895,6 +1063,13 @@ func parseAttachmentSpec(obj *unstructured.Unstructured) (AttachmentSpec, error)
 	if strings.TrimSpace(wlName) == "" || strings.TrimSpace(ct) == "" || strings.TrimSpace(prof) == "" {
 		return AttachmentSpec{}, fmt.Errorf("spec requires workloadRef.name, container, and localhostProfile")
 	}
+	var canonDigest string
+	if strings.TrimSpace(rawDigest) != "" {
+		canonDigest = CanonicalImageDigest(rawDigest)
+		if canonDigest == "" {
+			return AttachmentSpec{}, fmt.Errorf("invalid expectedImageDigest %q: want sha256:<64-hex>", rawDigest)
+		}
+	}
 	return AttachmentSpec{
 		WorkloadKind:         canonKind,
 		WorkloadName:         strings.TrimSpace(wlName),
@@ -902,7 +1077,139 @@ func parseAttachmentSpec(obj *unstructured.Unstructured) (AttachmentSpec, error)
 		Mode:                 mode,
 		LocalhostProfile:     strings.TrimSpace(prof),
 		ExpectedSpecChecksum: strings.TrimSpace(sum),
+		ExpectedImageDigest:  canonDigest,
 	}, nil
+}
+
+func CanonicalImageDigest(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	idx := strings.LastIndex(s, "sha256:")
+	if idx < 0 {
+		return ""
+	}
+	cand := s[idx:]
+	if len(cand) != len("sha256:")+spoSHA256HexLen {
+		return ""
+	}
+	for i := len("sha256:"); i < len(cand); i++ {
+		c := cand[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return cand
+}
+
+func resolveContainerImageDigest(
+	tpl corev1.PodTemplateSpec,
+	ctrName string,
+	pods []corev1.Pod,
+	kind, wlName string,
+) (string, string) {
+	var targetImg string
+	for i := range tpl.Spec.Containers {
+		if tpl.Spec.Containers[i].Name == ctrName {
+			targetImg = tpl.Spec.Containers[i].Image
+			break
+		}
+	}
+	collectFromPods := func(matchTemplateImage bool) []string {
+		seen := map[string]bool{}
+		for i := range pods {
+			p := &pods[i]
+			if p.DeletionTimestamp != nil || !podOwnedByWorkload(p, kind, wlName) {
+				continue
+			}
+			if matchTemplateImage && podContainerSpecImage(p, ctrName) != targetImg {
+				continue
+			}
+			for j := range p.Status.ContainerStatuses {
+				cs := &p.Status.ContainerStatuses[j]
+				if cs.Name != ctrName {
+					continue
+				}
+				d := CanonicalImageDigest(cs.ImageID)
+				if d == "" {
+					d = CanonicalImageDigest(cs.Image)
+				}
+				if d != "" {
+					seen[d] = true
+				}
+			}
+		}
+		return sortedKeys(seen)
+	}
+	digests := collectFromPods(true)
+	if len(digests) == 0 {
+		digests = collectFromPods(false)
+	}
+	if len(digests) > 1 {
+		return "", fmt.Sprintf("live pods for %s/%s container %s report conflicting image digests (%s)", kind, wlName, ctrName, strings.Join(digests, ", "))
+	}
+	if len(digests) == 1 {
+		return digests[0], ""
+	}
+	return CanonicalImageDigest(targetImg), ""
+}
+
+func podContainerSpecImage(p *corev1.Pod, ctrName string) string {
+	for i := range p.Spec.Containers {
+		if p.Spec.Containers[i].Name == ctrName {
+			return p.Spec.Containers[i].Image
+		}
+	}
+	return ""
+}
+
+func currentContainerAttachment(ct corev1.Container) (string, string) {
+	if ct.SecurityContext == nil {
+		return "", ""
+	}
+	if ct.SecurityContext.AppArmorProfile != nil &&
+		ct.SecurityContext.AppArmorProfile.Type == corev1.AppArmorProfileTypeLocalhost &&
+		ct.SecurityContext.AppArmorProfile.LocalhostProfile != nil {
+		prof := strings.TrimSpace(*ct.SecurityContext.AppArmorProfile.LocalhostProfile)
+		if prof != "" {
+			return inferModeFromProfileName(prof), prof
+		}
+	}
+	if ct.SecurityContext.SELinuxOptions != nil && strings.TrimSpace(ct.SecurityContext.SELinuxOptions.Type) != "" {
+		sel := strings.TrimSpace(ct.SecurityContext.SELinuxOptions.Type)
+		return inferModeFromProfileName(sel), sel
+	}
+	return "", ""
+}
+
+func inferModeFromProfileName(prof string) string {
+	base := strings.TrimSuffix(prof, ".process")
+	switch {
+	case strings.HasSuffix(base, "-e"), strings.HasSuffix(base, "_e"):
+		return "Enforce"
+	case strings.HasSuffix(base, "-c"), strings.HasSuffix(base, "_c"):
+		return "Complain"
+	default:
+		return ""
+	}
+}
+
+func blockedWithCurrent(ct corev1.Container, obj *unstructured.Unstructured, ns, name, msg string) AttachmentOutcome {
+	curMode, curProf := currentContainerAttachment(ct)
+	var verImg, verSum string
+	if curProf != "" && obj != nil {
+		verImg, _, _ = unstructured.NestedString(obj.Object, "status", "verifiedImageDigest")
+		verSum, _, _ = unstructured.NestedString(obj.Object, "status", "verifiedSpecChecksum")
+	}
+	return AttachmentOutcome{
+		Namespace:            ns,
+		Name:                 name,
+		Phase:                "Blocked",
+		AppliedMode:          curMode,
+		AppliedProfile:       curProf,
+		VerifiedImageDigest:  verImg,
+		VerifiedSpecChecksum: verSum,
+		Patched:              false,
+		Message:              msg,
+	}
 }
 
 func canonicalWorkloadKind(raw string) (string, error) {
@@ -919,10 +1226,12 @@ func canonicalWorkloadKind(raw string) (string, error) {
 
 func (c *Controller) applyValidatedAttachment(
 	ctx context.Context,
+	obj *unstructured.Unstructured,
 	ns, attName string,
 	spec AttachmentSpec,
 	hasAA, hasSel bool,
 	nodeStatuses []unstructured.Unstructured,
+	rpCache map[string]*sbob.RuntimeProfile,
 ) (AttachmentOutcome, error) {
 	tpl, patchFn, err := c.getWorkloadAccessor(ctx, ns, spec.WorkloadKind, spec.WorkloadName)
 	if err != nil {
@@ -963,20 +1272,20 @@ func (c *Controller) applyValidatedAttachment(
 	wl := boundWorkload{ns: ns, kind: spec.WorkloadKind, name: spec.WorkloadName, template: tpl}
 	bindVal, bErr := resolveBinding(wl, pods, profiles)
 	if bErr != nil {
-		return blockedOutcome(ns, attName, bErr.Error()), nil
+		return blockedWithCurrent(*targetCtr, obj, ns, attName, bErr.Error()), nil
 	}
 	if bindVal == "" {
-		return blockedOutcome(ns, attName, fmt.Sprintf("workload %s/%s/%s has no bound SBoB label %s", ns, spec.WorkloadKind, spec.WorkloadName, BindingLabel)), nil
+		return blockedWithCurrent(*targetCtr, obj, ns, attName, fmt.Sprintf("workload %s/%s/%s has no bound SBoB label %s", ns, spec.WorkloadKind, spec.WorkloadName, BindingLabel)), nil
 	}
 
-	rp, subOverlay, sourceName, err := resolveContainerProfile(wl, spec.Container, bindVal, profiles)
+	rp, subOverlay, sourceName, err := c.resolveContainerProfile(ctx, wl, spec.Container, bindVal, profiles, rpCache)
 	if err != nil {
-		return blockedOutcome(ns, attName, err.Error()), nil
+		return blockedWithCurrent(*targetCtr, obj, ns, attName, err.Error()), nil
 	}
 	m := FromProfile(rp, subOverlay)
 	specHex, err := ComputeSpecSHA256(m)
 	if err != nil {
-		return blockedOutcome(ns, attName, err.Error()), nil
+		return blockedWithCurrent(*targetCtr, obj, ns, attName, err.Error()), nil
 	}
 	id, err := BuildProfileIdentity(WorkloadTarget{
 		Namespace: ns,
@@ -985,16 +1294,28 @@ func (c *Controller) applyValidatedAttachment(
 		Container: spec.Container,
 	}, specHex, ns+"/"+sourceName, c.cfg.SPOVersion)
 	if err != nil {
-		return blockedOutcome(ns, attName, err.Error()), nil
+		return blockedWithCurrent(*targetCtr, obj, ns, attName, err.Error()), nil
 	}
 	if spec.ExpectedSpecChecksum != "" && spec.ExpectedSpecChecksum != id.SpecSHA256 && spec.ExpectedSpecChecksum != id.SpecHash8 {
-		return blockedOutcome(ns, attName, fmt.Sprintf("expectedSpecChecksum %q does not match current bound SBoB checksum %q", spec.ExpectedSpecChecksum, id.SpecSHA256)), nil
+		return blockedWithCurrent(*targetCtr, obj, ns, attName, fmt.Sprintf("expectedSpecChecksum %q does not match current bound SBoB checksum %q", spec.ExpectedSpecChecksum, id.SpecSHA256)), nil
+	}
+	liveDigest, digestConflict := resolveContainerImageDigest(tpl, spec.Container, pods, spec.WorkloadKind, spec.WorkloadName)
+	if spec.ExpectedImageDigest != "" {
+		if digestConflict != "" {
+			return blockedWithCurrent(*targetCtr, obj, ns, attName, digestConflict), nil
+		}
+		if liveDigest == "" {
+			return blockedWithCurrent(*targetCtr, obj, ns, attName, fmt.Sprintf("cannot verify expectedImageDigest %q: no running pod imageID or digest-pinned template image found for container %s", spec.ExpectedImageDigest, spec.Container)), nil
+		}
+		if liveDigest != spec.ExpectedImageDigest {
+			return blockedWithCurrent(*targetCtr, obj, ns, attName, fmt.Sprintf("expectedImageDigest %q does not match live container image digest %q", spec.ExpectedImageDigest, liveDigest)), nil
+		}
 	}
 
 	isSELinuxTarget := strings.HasSuffix(spec.LocalhostProfile, ".process")
 	if isSELinuxTarget {
 		if !hasSel {
-			return blockedOutcome(ns, attName, "SelinuxProfile CRD is not available on this cluster"), nil
+			return blockedWithCurrent(*targetCtr, obj, ns, attName, "SelinuxProfile CRD is not available on this cluster"), nil
 		}
 		wantType := id.SELinuxComplainType
 		crName := id.SELinuxComplainName
@@ -1003,16 +1324,19 @@ func (c *Controller) applyValidatedAttachment(
 			crName = id.SELinuxEnforceName
 		}
 		if spec.LocalhostProfile != wantType {
-			return blockedOutcome(ns, attName, fmt.Sprintf("SELinux profile %q does not match staged %s profile %q", spec.LocalhostProfile, spec.Mode, wantType)), nil
+			return blockedWithCurrent(*targetCtr, obj, ns, attName, fmt.Sprintf("SELinux profile %q does not match staged %s profile %q", spec.LocalhostProfile, spec.Mode, wantType)), nil
 		}
 		if msg := c.verifySPOObjectInstalled(ctx, SELinuxProfileGVR, id, crName, "SelinuxProfile-"+crName, nodeStatuses); msg != "" {
-			return blockedOutcome(ns, attName, msg), nil
+			return blockedWithCurrent(*targetCtr, obj, ns, attName, msg), nil
 		}
 		if containerHasSELinuxType(*targetCtr, spec.LocalhostProfile) && tpl.Labels[BindingLabel] == bindVal {
 			return AttachmentOutcome{
 				Namespace: ns, Name: attName, Phase: "Applied", AppliedMode: spec.Mode,
-				AppliedProfile: spec.LocalhostProfile, Patched: false,
-				Message: "container already attached to requested SELinux profile",
+				AppliedProfile:       spec.LocalhostProfile,
+				VerifiedImageDigest:  liveDigest,
+				VerifiedSpecChecksum: id.SpecSHA256,
+				Patched:              false,
+				Message:              "container already attached to requested SELinux profile",
 			}, nil
 		}
 		if err := patchContainerSELinux(ctx, patchFn, spec.Container, spec.LocalhostProfile, tpl.Labels[BindingLabel], bindVal); err != nil {
@@ -1020,29 +1344,35 @@ func (c *Controller) applyValidatedAttachment(
 		}
 		return AttachmentOutcome{
 			Namespace: ns, Name: attName, Phase: "Applied", AppliedMode: spec.Mode,
-			AppliedProfile: spec.LocalhostProfile, Patched: true,
-			Message: fmt.Sprintf("switched container %s to SELinux %s (%s)", spec.Container, spec.LocalhostProfile, spec.Mode),
+			AppliedProfile:       spec.LocalhostProfile,
+			VerifiedImageDigest:  liveDigest,
+			VerifiedSpecChecksum: id.SpecSHA256,
+			Patched:              true,
+			Message:              fmt.Sprintf("switched container %s to SELinux %s (%s)", spec.Container, spec.LocalhostProfile, spec.Mode),
 		}, nil
 	}
 
 	if !hasAA {
-		return blockedOutcome(ns, attName, "AppArmorProfile CRD is not available on this cluster"), nil
+		return blockedWithCurrent(*targetCtr, obj, ns, attName, "AppArmorProfile CRD is not available on this cluster"), nil
 	}
 	wantProf := id.ComplainName
 	if spec.Mode == "Enforce" {
 		wantProf = id.EnforceName
 	}
 	if spec.LocalhostProfile != wantProf {
-		return blockedOutcome(ns, attName, fmt.Sprintf("localhostProfile %q does not match staged %s profile %q for current bound SBoB", spec.LocalhostProfile, spec.Mode, wantProf)), nil
+		return blockedWithCurrent(*targetCtr, obj, ns, attName, fmt.Sprintf("localhostProfile %q does not match staged %s profile %q for current bound SBoB", spec.LocalhostProfile, spec.Mode, wantProf)), nil
 	}
 	if msg := c.verifySPOObjectInstalled(ctx, AppArmorProfileGVR, id, spec.LocalhostProfile, "AppArmorProfile-"+spec.LocalhostProfile, nodeStatuses); msg != "" {
-		return blockedOutcome(ns, attName, msg), nil
+		return blockedWithCurrent(*targetCtr, obj, ns, attName, msg), nil
 	}
 	if containerHasAppArmorProfile(*targetCtr, spec.LocalhostProfile) && tpl.Labels[BindingLabel] == bindVal {
 		return AttachmentOutcome{
 			Namespace: ns, Name: attName, Phase: "Applied", AppliedMode: spec.Mode,
-			AppliedProfile: spec.LocalhostProfile, Patched: false,
-			Message: "container already attached to requested profile",
+			AppliedProfile:       spec.LocalhostProfile,
+			VerifiedImageDigest:  liveDigest,
+			VerifiedSpecChecksum: id.SpecSHA256,
+			Patched:              false,
+			Message:              "container already attached to requested profile",
 		}, nil
 	}
 	if err := patchContainerAppArmor(ctx, patchFn, spec.Container, spec.LocalhostProfile, tpl.Labels[BindingLabel], bindVal); err != nil {
@@ -1050,8 +1380,11 @@ func (c *Controller) applyValidatedAttachment(
 	}
 	return AttachmentOutcome{
 		Namespace: ns, Name: attName, Phase: "Applied", AppliedMode: spec.Mode,
-		AppliedProfile: spec.LocalhostProfile, Patched: true,
-		Message: fmt.Sprintf("switched container %s to %s (%s)", spec.Container, spec.LocalhostProfile, spec.Mode),
+		AppliedProfile:       spec.LocalhostProfile,
+		VerifiedImageDigest:  liveDigest,
+		VerifiedSpecChecksum: id.SpecSHA256,
+		Patched:              true,
+		Message:              fmt.Sprintf("switched container %s to %s (%s)", spec.Container, spec.LocalhostProfile, spec.Mode),
 	}, nil
 }
 
@@ -1221,20 +1554,30 @@ func (c *Controller) writeAttachmentStatus(ctx context.Context, obj *unstructure
 	curPhase, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
 	curProf, _, _ := unstructured.NestedString(obj.Object, "status", "appliedProfile")
 	curMode, _, _ := unstructured.NestedString(obj.Object, "status", "appliedMode")
+	curDigest, _, _ := unstructured.NestedString(obj.Object, "status", "verifiedImageDigest")
+	curSpecSum, _, _ := unstructured.NestedString(obj.Object, "status", "verifiedSpecChecksum")
 	curMsg, _, _ := unstructured.NestedString(obj.Object, "status", "message")
 	curGen, _, _ := unstructured.NestedInt64(obj.Object, "status", "observedGeneration")
 	gen := obj.GetGeneration()
-	if curPhase == out.Phase && curProf == out.AppliedProfile && curMode == out.AppliedMode && curMsg == out.Message && curGen == gen {
+	if curPhase == out.Phase &&
+		curProf == out.AppliedProfile &&
+		curMode == out.AppliedMode &&
+		curDigest == out.VerifiedImageDigest &&
+		curSpecSum == out.VerifiedSpecChecksum &&
+		curMsg == out.Message &&
+		curGen == gen {
 		return nil
 	}
 	cp := obj.DeepCopy()
 	statusMap := map[string]any{
-		"observedGeneration": gen,
-		"phase":              out.Phase,
-		"appliedMode":        out.AppliedMode,
-		"appliedProfile":     out.AppliedProfile,
-		"message":            out.Message,
-		"lastTransitionTime": c.now().UTC().Format(time.RFC3339),
+		"observedGeneration":   gen,
+		"phase":                out.Phase,
+		"appliedMode":          out.AppliedMode,
+		"appliedProfile":       out.AppliedProfile,
+		"verifiedImageDigest":  out.VerifiedImageDigest,
+		"verifiedSpecChecksum": out.VerifiedSpecChecksum,
+		"message":              out.Message,
+		"lastTransitionTime":   c.now().UTC().Format(time.RFC3339),
 	}
 	if err := unstructured.SetNestedMap(cp.Object, statusMap, "status"); err != nil {
 		return err
