@@ -277,6 +277,7 @@ func (c *Controller) stageBoundWorkloads(
 	if err != nil {
 		return 0, nil, err
 	}
+	readyNodes := c.listReadyNodeLSMs(ctx)
 	staged := 0
 	var stageErrs []string
 	for _, wl := range workloads {
@@ -288,26 +289,140 @@ func (c *Controller) stageBoundWorkloads(
 		if bindVal == "" {
 			continue
 		}
+		wlAA, wlSel := resolveWorkloadLSMs(wl, podsByNS[wl.ns], readyNodes, hasAA, hasSel)
+		if !wlAA && !wlSel {
+			continue
+		}
 		wlStaged := false
 		for _, ct := range wl.template.Spec.Containers {
-			id, err := c.stageContainer(ctx, wl, ct, bindVal, profilesByNS[wl.ns], hasAA, hasSel)
+			id, err := c.stageContainer(ctx, wl, ct, bindVal, profilesByNS[wl.ns], wlAA, wlSel)
 			if err != nil {
 				stageErrs = append(stageErrs, fmt.Sprintf("%s/%s/%s (%s): %v", wl.ns, wl.kind, wl.name, ct.Name, err))
 				continue
 			}
 			wlStaged = true
-			keepProfiles[id.ComplainName] = true
-			keepProfiles[id.EnforceName] = true
-			keepProfiles[id.SELinuxComplainName] = true
-			keepProfiles[id.SELinuxEnforceName] = true
-			keepProfiles[id.SELinuxComplainType] = true
-			keepProfiles[id.SELinuxEnforceType] = true
+			if wlAA {
+				keepProfiles[id.ComplainName] = true
+				keepProfiles[id.EnforceName] = true
+			}
+			if wlSel {
+				keepProfiles[id.SELinuxComplainName] = true
+				keepProfiles[id.SELinuxEnforceName] = true
+				keepProfiles[id.SELinuxComplainType] = true
+				keepProfiles[id.SELinuxEnforceType] = true
+			}
 		}
 		if wlStaged {
 			staged++
 		}
 	}
 	return staged, stageErrs, nil
+}
+
+type nodeLSMInfo struct {
+	lsm    string
+	labels map[string]string
+}
+
+func (c *Controller) listReadyNodeLSMs(ctx context.Context) map[string]nodeLSMInfo {
+	nodes, err := c.k8s.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil || nodes == nil || len(nodes.Items) == 0 {
+		return nil
+	}
+	out := make(map[string]nodeLSMInfo, len(nodes.Items))
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		if n.Spec.Unschedulable || !isNodeReady(n) {
+			continue
+		}
+		lsm := detectNodeLSM(n)
+		if lsm == "" {
+			continue
+		}
+		out[n.Name] = nodeLSMInfo{lsm: lsm, labels: n.Labels}
+	}
+	return out
+}
+
+func isNodeReady(n *corev1.Node) bool {
+	if len(n.Status.Conditions) == 0 {
+		return true
+	}
+	for _, cond := range n.Status.Conditions {
+		if cond.Type == corev1.NodeReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return true
+}
+
+func detectNodeLSM(n *corev1.Node) string {
+	for _, k := range []string{"lsm", "security.sbob/lsm"} {
+		switch strings.ToLower(strings.TrimSpace(n.Labels[k])) {
+		case "apparmor":
+			return "apparmor"
+		case "selinux":
+			return "selinux"
+		}
+	}
+	osImg := strings.ToLower(n.Status.NodeInfo.OSImage)
+	for _, selSub := range []string{"rocky", "red hat", "rhel", "almalinux", "centos", "fedora", "bottlerocket", "coreos", "oracle linux", "amazon linux"} {
+		if strings.Contains(osImg, selSub) {
+			return "selinux"
+		}
+	}
+	for _, aaSub := range []string{"ubuntu", "debian", "suse", "sles", "gardenlinux", "container-optimized os"} {
+		if strings.Contains(osImg, aaSub) {
+			return "apparmor"
+		}
+	}
+	return ""
+}
+
+func resolveWorkloadLSMs(wl boundWorkload, nsPods []corev1.Pod, readyNodes map[string]nodeLSMInfo, hasAA, hasSel bool) (bool, bool) {
+	if len(readyNodes) == 0 {
+		return hasAA, hasSel
+	}
+	var wantAA, wantSel bool
+	matchedPod := false
+	for i := range nsPods {
+		p := &nsPods[i]
+		if p.Spec.NodeName == "" || !podOwnedByWorkload(p, wl.kind, wl.name) {
+			continue
+		}
+		if info, ok := readyNodes[p.Spec.NodeName]; ok {
+			matchedPod = true
+			if info.lsm == "apparmor" {
+				wantAA = true
+			} else if info.lsm == "selinux" {
+				wantSel = true
+			}
+		}
+	}
+	if !matchedPod {
+		sel := wl.template.Spec.NodeSelector
+		for _, info := range readyNodes {
+			match := true
+			for k, v := range sel {
+				if info.labels[k] != v {
+					match = false
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+			if info.lsm == "apparmor" {
+				wantAA = true
+			} else if info.lsm == "selinux" {
+				wantSel = true
+			}
+		}
+	}
+	if !wantAA && !wantSel {
+		return hasAA, hasSel
+	}
+	return hasAA && wantAA, hasSel && wantSel
 }
 
 func (c *Controller) discoverCandidateWorkloads(

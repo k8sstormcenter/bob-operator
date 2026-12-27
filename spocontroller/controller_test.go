@@ -267,3 +267,57 @@ func TestController_UISBoBOverlaySubtractRestagesCleanProfiles(t *testing.T) {
 	roPaths, _, _ := unstructured.NestedStringSlice(aaList.Items[0].Object, "spec", "abstract", "filesystem", "readOnlyPaths")
 	assert.Contains(t, roPaths, "/etc/nginx/conf.d/app.conf")
 }
+
+func TestController_NodeLSMTargetingStagesMatchingLSMOnly(t *testing.T) {
+	ctx := context.Background()
+	aaNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "ubuntu-node", Labels: map[string]string{"kubernetes.io/hostname": "ubuntu-node"}},
+		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{OSImage: "Ubuntu 24.04.4 LTS"}},
+	}
+	selNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "rocky-node", Labels: map[string]string{"kubernetes.io/hostname": "rocky-node"}},
+		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{OSImage: "Rocky Linux 9.9 (Blue Onyx)"}},
+	}
+	aaDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "aa-app", Namespace: "demo"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{BindingLabel: "aa-sbob"}},
+				Spec: corev1.PodSpec{
+					NodeSelector: map[string]string{"kubernetes.io/hostname": "ubuntu-node"},
+					Containers:   []corev1.Container{{Name: "app", Image: "nginx:1.28"}},
+				},
+			},
+		},
+	}
+	selDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "sel-app", Namespace: "demo"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{BindingLabel: "sel-sbob"}},
+				Spec: corev1.PodSpec{
+					NodeSelector: map[string]string{"kubernetes.io/hostname": "rocky-node"},
+					Containers:   []corev1.Container{{Name: "app", Image: "nginx:1.28"}},
+				},
+			},
+		},
+	}
+	k8sClient := k8sfake.NewSimpleClientset(aaNode, selNode, aaDep, selDep)
+	dynClient := newFakeDynamic(
+		makeAuthoredRuntimeProfile("demo", "aa-sbob-app"),
+		makeAuthoredRuntimeProfile("demo", "sel-sbob-app"),
+	)
+	ctrl := NewController(k8sClient, dynClient, config.SPOControllerConfig{Enabled: true}, nil)
+
+	tick, err := ctrl.Step(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, tick.WorkloadsStaged)
+
+	aaList, err := dynClient.Resource(AppArmorProfileGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Len(t, aaList.Items, 2, "only AppArmor node workload should get AppArmorProfile pair")
+
+	selList, err := dynClient.Resource(SELinuxProfileGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Len(t, selList.Items, 2, "only SELinux node workload should get SelinuxProfile pair")
+}
