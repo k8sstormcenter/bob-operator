@@ -84,6 +84,8 @@ type Model struct {
 	DenyExecs        []string
 	DenyFiles        []string
 	DenyCapabilities []string
+	DenyListen       []Port
+	DenyConnect      []Port
 	Notes            []string
 }
 
@@ -202,8 +204,9 @@ func FromProfile(shadow, subtract *sbob.RuntimeProfile) *Model {
 		}
 	}
 	m.Capabilities = sortedKeys(caps)
-	m.Listen = collectPorts(shadow.Spec.Ingress)
-	m.Connect = collectPorts(shadow.Spec.Egress)
+	dl, dcPorts := collectSubtractedPorts(shadow, subtract)
+	m.Listen = filterPorts(collectPorts(shadow.Spec.Ingress), dl)
+	m.Connect = filterPorts(collectPorts(shadow.Spec.Egress), dcPorts)
 	if len(de) > 0 {
 		m.DenyExecs = sortedKeys(de)
 	}
@@ -212,6 +215,12 @@ func FromProfile(shadow, subtract *sbob.RuntimeProfile) *Model {
 	}
 	if len(dc) > 0 {
 		m.DenyCapabilities = sortedKeys(dc)
+	}
+	if len(dl) > 0 {
+		m.DenyListen = sortedPortKeys(dl)
+	}
+	if len(dcPorts) > 0 {
+		m.DenyConnect = sortedPortKeys(dcPorts)
 	}
 	return m
 }
@@ -266,6 +275,49 @@ func collectPorts(neighbors []sbob.NetworkNeighbor) []Port {
 	}
 	out := make([]Port, 0, len(seen))
 	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Protocol != out[j].Protocol {
+			return out[i].Protocol < out[j].Protocol
+		}
+		return out[i].Number < out[j].Number
+	})
+	return out
+}
+
+func collectSubtractedPorts(shadow, subtract *sbob.RuntimeProfile) (map[Port]bool, map[Port]bool) {
+	dl, dc := map[Port]bool{}, map[Port]bool{}
+	for _, src := range []*sbob.RuntimeProfile{shadow, subtract} {
+		if src == nil || src.Spec.Subtract == nil {
+			continue
+		}
+		for _, p := range collectPorts(src.Spec.Subtract.Ingress) {
+			dl[p] = true
+		}
+		for _, p := range collectPorts(src.Spec.Subtract.Egress) {
+			dc[p] = true
+		}
+	}
+	return dl, dc
+}
+
+func filterPorts(in []Port, deny map[Port]bool) []Port {
+	if len(deny) == 0 {
+		return in
+	}
+	out := make([]Port, 0, len(in))
+	for _, p := range in {
+		if !deny[p] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func sortedPortKeys(m map[Port]bool) []Port {
+	out := make([]Port, 0, len(m))
+	for p := range m {
 		out = append(out, p)
 	}
 	sort.Slice(out, func(i, j int) bool {
