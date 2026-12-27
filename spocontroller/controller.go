@@ -30,7 +30,6 @@ const (
 	DefaultReconcileInterval = 15 * time.Second
 	DefaultGCGracePeriod     = 10 * time.Minute
 	BindingLabel             = conventions.LabelUserDefinedProfile
-	portableSELinuxAnn       = "sbob/selinux-portable"
 )
 
 var (
@@ -39,10 +38,10 @@ var (
 		Version:  "v1",
 		Resource: "apparmorprofiles",
 	}
-	RawSELinuxProfileGVR = schema.GroupVersionResource{
+	SELinuxProfileGVR = schema.GroupVersionResource{
 		Group:    "security-profiles-operator.x-k8s.io",
 		Version:  "v1",
-		Resource: "rawselinuxprofiles",
+		Resource: "selinuxprofiles",
 	}
 	NodeStatusGVR = schema.GroupVersionResource{
 		Group:    "security-profiles-operator.x-k8s.io",
@@ -185,7 +184,7 @@ func (c *Controller) Step(ctx context.Context) (TickResult, error) {
 	if aaErr != nil {
 		return TickResult{}, aaErr
 	}
-	hasSel, selErr := c.resourceServed(ctx, RawSELinuxProfileGVR)
+	hasSel, selErr := c.resourceServed(ctx, SELinuxProfileGVR)
 	if selErr != nil {
 		return TickResult{}, selErr
 	}
@@ -201,9 +200,8 @@ func (c *Controller) Step(ctx context.Context) (TickResult, error) {
 		return c.skipNamespace != nil && c.skipNamespace(ns)
 	}
 
-	portableSELinux := c.detectUbuntuSELinuxNode(ctx, hasSel)
 	keepProfiles := map[string]bool{}
-	staged, stageErrs, err := c.stageBoundWorkloads(ctx, hasAA, hasSel, portableSELinux, isExcluded, keepProfiles)
+	staged, stageErrs, err := c.stageBoundWorkloads(ctx, hasAA, hasSel, isExcluded, keepProfiles)
 	if err != nil {
 		return TickResult{SPOAvailable: true}, err
 	}
@@ -262,25 +260,6 @@ func (c *Controller) resourceServed(ctx context.Context, gvr schema.GroupVersion
 	return false, err
 }
 
-func (c *Controller) detectUbuntuSELinuxNode(ctx context.Context, hasSel bool) bool {
-	if !hasSel {
-		return false
-	}
-	nodes, err := c.k8s.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return false
-	}
-	for i := range nodes.Items {
-		osImg := strings.ToLower(nodes.Items[i].Status.NodeInfo.OSImage)
-		if strings.Contains(osImg, "ubuntu") || strings.Contains(osImg, "debian") {
-			if nodes.Items[i].Labels["lsm"] == "selinux" || nodes.Items[i].Labels["security.sbob/lsm"] == "selinux" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 type boundWorkload struct {
 	ns       string
 	kind     string
@@ -290,7 +269,7 @@ type boundWorkload struct {
 
 func (c *Controller) stageBoundWorkloads(
 	ctx context.Context,
-	hasAA, hasSel, portableSELinux bool,
+	hasAA, hasSel bool,
 	isExcluded func(string) bool,
 	keepProfiles map[string]bool,
 ) (int, []string, error) {
@@ -311,7 +290,7 @@ func (c *Controller) stageBoundWorkloads(
 		}
 		wlStaged := false
 		for _, ct := range wl.template.Spec.Containers {
-			id, err := c.stageContainer(ctx, wl, ct, bindVal, profilesByNS[wl.ns], hasAA, hasSel, portableSELinux)
+			id, err := c.stageContainer(ctx, wl, ct, bindVal, profilesByNS[wl.ns], hasAA, hasSel)
 			if err != nil {
 				stageErrs = append(stageErrs, fmt.Sprintf("%s/%s/%s (%s): %v", wl.ns, wl.kind, wl.name, ct.Name, err))
 				continue
@@ -675,7 +654,7 @@ func (c *Controller) stageContainer(
 	ct corev1.Container,
 	bindVal string,
 	nsProfiles []*sbob.RuntimeProfile,
-	hasAA, hasSel, portableSELinux bool,
+	hasAA, hasSel bool,
 ) (ProfileIdentity, error) {
 	rp, subOverlay, sourceName, err := resolveContainerProfile(wl, ct.Name, bindVal, nsProfiles)
 	if err != nil {
@@ -705,11 +684,10 @@ func (c *Controller) stageContainer(
 		}
 	}
 	if hasSel {
-		usePortable := portableSELinux || strings.EqualFold(rp.Metadata.Annotations[portableSELinuxAnn], "true")
-		if err := c.ensureRawSELinuxCR(ctx, m, id, id.SELinuxComplainName, id.SELinuxComplainBlock, true, usePortable); err != nil {
+		if err := c.ensureSELinuxCR(ctx, m, id, id.SELinuxComplainName, true); err != nil {
 			return ProfileIdentity{}, err
 		}
-		if err := c.ensureRawSELinuxCR(ctx, m, id, id.SELinuxEnforceName, id.SELinuxEnforceBlock, false, usePortable); err != nil {
+		if err := c.ensureSELinuxCR(ctx, m, id, id.SELinuxEnforceName, false); err != nil {
 			return ProfileIdentity{}, err
 		}
 	}
@@ -735,21 +713,21 @@ func (c *Controller) ensureAppArmorCR(ctx context.Context, m *Model, id ProfileI
 	return nil
 }
 
-func (c *Controller) ensureRawSELinuxCR(ctx context.Context, m *Model, id ProfileIdentity, crName, blockName string, complain, portable bool) error {
-	existing, err := c.dyn.Resource(RawSELinuxProfileGVR).Get(ctx, crName, metav1.GetOptions{})
+func (c *Controller) ensureSELinuxCR(ctx context.Context, m *Model, id ProfileIdentity, crName string, complain bool) error {
+	existing, err := c.dyn.Resource(SELinuxProfileGVR).Get(ctx, crName, metav1.GetOptions{})
 	if err == nil {
 		return CheckProfileCollision(id.Target, crName, existing.GetAnnotations())
 	}
 	if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("getting RawSelinuxProfile %s: %w", crName, err)
+		return fmt.Errorf("getting SelinuxProfile %s: %w", crName, err)
 	}
-	desired, err := BuildRawSELinuxUnstructured(m, id, crName, blockName, complain, portable)
+	desired, err := BuildSELinuxUnstructured(m, id, crName, complain)
 	if err != nil {
 		return err
 	}
-	_, err = c.dyn.Resource(RawSELinuxProfileGVR).Create(ctx, desired, metav1.CreateOptions{})
+	_, err = c.dyn.Resource(SELinuxProfileGVR).Create(ctx, desired, metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("creating RawSelinuxProfile %s: %w", crName, err)
+		return fmt.Errorf("creating SelinuxProfile %s: %w", crName, err)
 	}
 	return nil
 }
@@ -901,7 +879,7 @@ func (c *Controller) applyValidatedAttachment(
 	isSELinuxTarget := strings.HasSuffix(spec.LocalhostProfile, ".process")
 	if isSELinuxTarget {
 		if !hasSel {
-			return blockedOutcome(ns, attName, "RawSelinuxProfile CRD is not available on this cluster"), nil
+			return blockedOutcome(ns, attName, "SelinuxProfile CRD is not available on this cluster"), nil
 		}
 		wantType := id.SELinuxComplainType
 		crName := id.SELinuxComplainName
@@ -912,7 +890,7 @@ func (c *Controller) applyValidatedAttachment(
 		if spec.LocalhostProfile != wantType {
 			return blockedOutcome(ns, attName, fmt.Sprintf("SELinux profile %q does not match staged %s profile %q", spec.LocalhostProfile, spec.Mode, wantType)), nil
 		}
-		if msg := c.verifySPOObjectInstalled(ctx, RawSELinuxProfileGVR, id, crName, "RawSelinuxProfile-"+crName, nodeStatuses); msg != "" {
+		if msg := c.verifySPOObjectInstalled(ctx, SELinuxProfileGVR, id, crName, "SelinuxProfile-"+crName, nodeStatuses); msg != "" {
 			return blockedOutcome(ns, attName, msg), nil
 		}
 		if containerHasSELinuxType(*targetCtr, spec.LocalhostProfile) && tpl.Labels[BindingLabel] == bindVal {
@@ -1168,7 +1146,7 @@ func (c *Controller) cleanupUnusedProfiles(ctx context.Context, hasAA, hasSel bo
 		deleted += n
 	}
 	if hasSel {
-		n, err := c.cleanupGVR(ctx, RawSELinuxProfileGVR, refs, keep, now)
+		n, err := c.cleanupGVR(ctx, SELinuxProfileGVR, refs, keep, now)
 		if err != nil {
 			return deleted, err
 		}
@@ -1191,8 +1169,9 @@ func (c *Controller) cleanupGVR(ctx context.Context, gvr schema.GroupVersionReso
 	for i := range list.Items {
 		item := &list.Items[i]
 		name := item.GetName()
-		selType := strings.ReplaceAll(name, "-", "_") + ".process"
-		if refs[name] || keep[name] || refs[selType] || keep[selType] {
+		selType := name + ".process"
+		legacySelType := strings.ReplaceAll(name, "-", "_") + ".process"
+		if refs[name] || keep[name] || refs[selType] || keep[selType] || refs[legacySelType] || keep[legacySelType] {
 			continue
 		}
 		if item.GetAnnotations()[conventions.AnnotationInstanceID] == "" {

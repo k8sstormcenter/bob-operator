@@ -402,8 +402,8 @@ func BuildProfileIdentity(target WorkloadTarget, specSHA256, sourceProfile, spoV
 		SELinuxEnforceName:   selEName,
 		SELinuxComplainBlock: selCBlock,
 		SELinuxEnforceBlock:  selEBlock,
-		SELinuxComplainType:  selCBlock + ".process",
-		SELinuxEnforceType:   selEBlock + ".process",
+		SELinuxComplainType:  selCName + ".process",
+		SELinuxEnforceType:   selEName + ".process",
 		Labels:               labels,
 		Annotations:          ann,
 	}, nil
@@ -482,27 +482,47 @@ func BuildAppArmorUnstructured(m *Model, id ProfileIdentity, name string, compla
 	return obj, nil
 }
 
-func BuildRawSELinuxUnstructured(m *Model, id ProfileIdentity, crName, blockName string, complain, portable bool) (*unstructured.Unstructured, error) {
+func BuildSELinuxUnstructured(m *Model, id ProfileIdentity, crName string, complain bool) (*unstructured.Unstructured, error) {
 	buckets, err := collectSPOBuckets(m)
 	if err != nil {
 		return nil, err
 	}
-	policy := renderSELinuxCIL(m, blockName, complain, portable)
 	anns := copyStringMap(id.Annotations)
 	anns[annEnforceOverlapWarnings] = buildOverlapLinesJSON(m, buckets)
 	anns[annNotExpressedCount] = strconv.Itoa(len(m.Execs) + len(m.Files))
 	anns[annSubtractUnexpressedCount] = strconv.Itoa(len(m.DenyExecs) + len(m.DenyFiles) + len(m.DenyCapabilities))
 
+	mode := "Enforcing"
+	if complain {
+		mode = "Permissive"
+	}
+	inheritName := "container"
+	if len(m.Listen)+len(m.Connect) > 0 {
+		inheritName = "restricted_net_container"
+	}
+	spec := map[string]any{
+		"mode": mode,
+		"inherit": []any{
+			map[string]any{
+				"kind": "System",
+				"name": inheritName,
+			},
+		},
+	}
+
+	allow := buildSELinuxAllowMap(m)
+	if len(allow) > 0 {
+		spec["allow"] = allow
+	}
+
 	obj := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "security-profiles-operator.x-k8s.io/v1",
-			"kind":       "RawSelinuxProfile",
+			"kind":       "SelinuxProfile",
 			"metadata": map[string]any{
 				"name": crName,
 			},
-			"spec": map[string]any{
-				"policy": policy,
-			},
+			"spec": spec,
 		},
 	}
 	obj.SetLabels(copyStringMap(id.Labels))
@@ -510,26 +530,9 @@ func BuildRawSELinuxUnstructured(m *Model, id ProfileIdentity, crName, blockName
 	return obj, nil
 }
 
-func renderSELinuxCIL(m *Model, blockName string, complain, portable bool) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "(block %s\n", blockName)
-	if portable {
-		b.WriteString("    (type process)\n")
-		b.WriteString("    (roletype system_r process)\n")
-		b.WriteString("    (typeattributeset domain (process))\n")
-		b.WriteString("    (typeattributeset container_domain (process))\n")
-		if len(m.Listen)+len(m.Connect) > 0 {
-			b.WriteString("    (typeattributeset container_net_domain (process))\n")
-		}
-	} else {
-		if len(m.Listen)+len(m.Connect) > 0 {
-			b.WriteString("    (blockinherit restricted_net_container)\n")
-		} else {
-			b.WriteString("    (blockinherit container)\n")
-		}
-	}
-
-	var c1, c2 []string
+func buildSELinuxAllowMap(m *Model) map[string]any {
+	allow := map[string]any{}
+	var c1, c2 []any
 	for _, c := range m.Capabilities {
 		if capability2[c] {
 			c2 = append(c2, c)
@@ -537,34 +540,59 @@ func renderSELinuxCIL(m *Model, blockName string, complain, portable bool) strin
 			c1 = append(c1, c)
 		}
 	}
-	if len(c1) > 0 {
-		fmt.Fprintf(&b, "    (allow process process (capability (%s)))\n", strings.Join(c1, " "))
-	}
-	if len(c2) > 0 {
-		fmt.Fprintf(&b, "    (allow process process (capability2 (%s)))\n", strings.Join(c2, " "))
+	if len(c1) > 0 || len(c2) > 0 {
+		selfMap := map[string]any{}
+		if len(c1) > 0 {
+			selfMap["capability"] = c1
+		}
+		if len(c2) > 0 {
+			selfMap["capability2"] = c2
+		}
+		allow["@self"] = selfMap
 	}
 
-	writePort := func(p Port, perm string) {
-		t := defaultSELinuxPortType(p.Number)
-		class := "tcp_socket"
-		if p.Protocol == "udp" {
-			class = "udp_socket"
+	portPerms := map[string]map[string][]string{}
+	addPortPerm := func(portType, sockClass, perm string) {
+		byClass := portPerms[portType]
+		if byClass == nil {
+			byClass = map[string][]string{}
+			portPerms[portType] = byClass
 		}
-		fmt.Fprintf(&b, "    (allow process %s (%s (%s)))\n", t, class, perm)
+		for _, existing := range byClass[sockClass] {
+			if existing == perm {
+				return
+			}
+		}
+		byClass[sockClass] = append(byClass[sockClass], perm)
 	}
 	for _, p := range m.Listen {
-		writePort(p, "name_bind")
+		t := defaultSELinuxPortType(p.Number)
+		cls := "tcp_socket"
+		if p.Protocol == "udp" {
+			cls = "udp_socket"
+		}
+		addPortPerm(t, cls, "name_bind")
 	}
 	for _, p := range m.Connect {
 		if p.Protocol == "tcp" {
-			writePort(p, "name_connect")
+			t := defaultSELinuxPortType(p.Number)
+			addPortPerm(t, "tcp_socket", "name_connect")
 		}
 	}
-	if complain {
-		b.WriteString("    (typepermissive process)\n")
+	for _, portType := range sortedKeys(portPerms) {
+		classMap := map[string]any{}
+		for _, sockClass := range sortedKeys(portPerms[portType]) {
+			perms := portPerms[portType][sockClass]
+			sort.Strings(perms)
+			items := make([]any, 0, len(perms))
+			for _, p := range perms {
+				items = append(items, p)
+			}
+			classMap[sockClass] = items
+		}
+		allow[portType] = classMap
 	}
-	b.WriteString(")\n")
-	return b.String()
+	return allow
 }
 
 func defaultSELinuxPortType(n int32) string {

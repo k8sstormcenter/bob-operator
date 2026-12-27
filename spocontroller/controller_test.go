@@ -3,7 +3,6 @@ package spocontroller
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 
@@ -25,7 +24,7 @@ func newFakeDynamic(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 	scheme := runtime.NewScheme()
 	listKinds := map[schema.GroupVersionResource]string{
 		AppArmorProfileGVR:    "AppArmorProfileList",
-		RawSELinuxProfileGVR:  "RawSelinuxProfileList",
+		SELinuxProfileGVR:     "SelinuxProfileList",
 		NodeStatusGVR:         "SecurityProfileNodeStatusList",
 		AppArmorAttachmentGVR: "AppArmorAttachmentList",
 		RuntimeProfileGVR:     "RuntimeProfileList",
@@ -103,7 +102,7 @@ func TestController_StagesAppArmorAndSELinuxAndAppliesAttachmentsWithoutManualBo
 	require.NoError(t, err)
 	require.Len(t, aaList.Items, 2)
 
-	selList, err := dynClient.Resource(RawSELinuxProfileGVR).List(ctx, metav1.ListOptions{})
+	selList, err := dynClient.Resource(SELinuxProfileGVR).List(ctx, metav1.ListOptions{})
 	require.NoError(t, err)
 	require.Len(t, selList.Items, 2)
 
@@ -128,10 +127,14 @@ func TestController_StagesAppArmorAndSELinuxAndAppliesAttachmentsWithoutManualBo
 
 	var selComplainName, selEnforceName string
 	for _, item := range selList.Items {
-		pol, _, _ := unstructured.NestedString(item.Object, "spec", "policy")
-		if strings.Contains(pol, "(typepermissive process)") {
+		mode, _, _ := unstructured.NestedString(item.Object, "spec", "mode")
+		caps, _, _ := unstructured.NestedStringSlice(item.Object, "spec", "allow", "@self", "capability")
+		assert.Equal(t, []string{"setgid", "setuid"}, caps)
+		tcpPerms, _, _ := unstructured.NestedStringSlice(item.Object, "spec", "allow", "unreserved_port_t", "tcp_socket")
+		assert.Equal(t, []string{"name_bind"}, tcpPerms)
+		if mode == "Permissive" {
 			selComplainName = item.GetName()
-		} else {
+		} else if mode == "Enforcing" {
 			selEnforceName = item.GetName()
 		}
 	}
