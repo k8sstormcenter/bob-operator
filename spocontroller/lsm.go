@@ -97,23 +97,23 @@ type WorkloadTarget struct {
 }
 
 type ProfileIdentity struct {
-	Target              WorkloadTarget
-	SourceProfile       string
-	SPOVersion          string
-	SpecSHA256          string
-	IDHash8             string
-	SpecHash8           string
-	Slug                string
-	ComplainName        string
-	EnforceName         string
-	SELinuxComplainName string
-	SELinuxEnforceName  string
+	Target               WorkloadTarget
+	SourceProfile        string
+	SPOVersion           string
+	SpecSHA256           string
+	IDHash8              string
+	SpecHash8            string
+	Slug                 string
+	ComplainName         string
+	EnforceName          string
+	SELinuxComplainName  string
+	SELinuxEnforceName   string
 	SELinuxComplainBlock string
 	SELinuxEnforceBlock  string
 	SELinuxComplainType  string
 	SELinuxEnforceType   string
-	Labels              map[string]string
-	Annotations         map[string]string
+	Labels               map[string]string
+	Annotations          map[string]string
 }
 
 type spoIdentityPayload struct {

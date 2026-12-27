@@ -502,6 +502,8 @@ func TestController_VerifiesImageDigestAndEnforcesAttackerProofInvariant(t *test
 	assert.Equal(t, "Blocked", tickRolloutMismatch.Attachments[0].Phase)
 	assert.Equal(t, "Enforce", tickRolloutMismatch.Attachments[0].AppliedMode)
 	assert.Equal(t, enforceName, tickRolloutMismatch.Attachments[0].AppliedProfile)
+	assert.Equal(t, digestA, tickRolloutMismatch.Attachments[0].VerifiedImageDigest)
+	assert.Equal(t, specChecksum, tickRolloutMismatch.Attachments[0].VerifiedSpecChecksum)
 	assert.Contains(t, tickRolloutMismatch.Attachments[0].Message, "expectedImageDigest")
 
 	depStillEnforced, err := k8sClient.AppsV1().Deployments("demo").Get(ctx, "api", metav1.GetOptions{})
@@ -515,7 +517,7 @@ func TestController_NodeLSMRefinements_UbuntuSELinuxAndCordonedPod(t *testing.T)
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "ubuntu-sel-node",
 			Labels: map[string]string{
-				"kubernetes.io/hostname":                         "ubuntu-sel-node",
+				"kubernetes.io/hostname":                             "ubuntu-sel-node",
 				"security.profiles-operator.x-k8s.io/enable-selinux": "true",
 			},
 		},
