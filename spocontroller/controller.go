@@ -846,12 +846,18 @@ func (c *Controller) applyValidatedAttachment(
 		return blockedOutcome(ns, attName, fmt.Sprintf("container %s not found in %s/%s/%s", spec.Container, ns, spec.WorkloadKind, spec.WorkloadName)), nil
 	}
 
-	nsPods, _ := c.k8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	nsPods, err := c.k8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return AttachmentOutcome{}, fmt.Errorf("list pods in %s: %w", ns, err)
+	}
 	var pods []corev1.Pod
 	if nsPods != nil {
 		pods = nsPods.Items
 	}
-	rpList, _ := c.dyn.Resource(RuntimeProfileGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+	rpList, err := c.dyn.Resource(RuntimeProfileGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return AttachmentOutcome{}, fmt.Errorf("list runtimeprofiles in %s: %w", ns, err)
+	}
 	var profiles []*sbob.RuntimeProfile
 	if rpList != nil {
 		for i := range rpList.Items {

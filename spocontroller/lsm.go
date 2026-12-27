@@ -491,7 +491,7 @@ func BuildRawSELinuxUnstructured(m *Model, id ProfileIdentity, crName, blockName
 	anns := copyStringMap(id.Annotations)
 	anns[annEnforceOverlapWarnings] = buildOverlapLinesJSON(m, buckets)
 	anns[annNotExpressedCount] = strconv.Itoa(len(m.Execs) + len(m.Files))
-	anns[annSubtractUnexpressedCount] = strconv.Itoa(len(m.DenyExecs) + len(m.DenyFiles))
+	anns[annSubtractUnexpressedCount] = strconv.Itoa(len(m.DenyExecs) + len(m.DenyFiles) + len(m.DenyCapabilities))
 
 	obj := &unstructured.Unstructured{
 		Object: map[string]any{
@@ -681,13 +681,17 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets) string {
 		})
 	}
 	for i, c := range m.Capabilities {
+		selCapClass := "capability"
+		if capability2[c] {
+			selCapClass = "capability2"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("cap-%d", i),
 			Dimension:       "cap",
 			InSBOB:          true,
 			SBOBSyntax:      "cap: [" + c + "]",
 			AppArmorSyntax:  "capability " + c + ",",
-			SELinuxSyntax:   "(allow process process (capability (" + c + ")))",
+			SELinuxSyntax:   "(allow process process (" + selCapClass + " (" + c + ")))",
 			AppArmorConvert: true,
 			SELinuxConvert:  true,
 			AppArmorMapNote: "= Match",
@@ -695,13 +699,17 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets) string {
 		})
 	}
 	for i, c := range m.DenyCapabilities {
+		selCapClass := "capability"
+		if capability2[c] {
+			selCapClass = "capability2"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("sub-cap-%d", i),
 			Dimension:       "cap",
 			InSBOB:          false,
 			SBOBSyntax:      "cap: [" + c + "]",
 			AppArmorSyntax:  "capability " + c + ",",
-			SELinuxSyntax:   "(allow process process (capability (" + c + ")))",
+			SELinuxSyntax:   "(allow process process (" + selCapClass + " (" + c + ")))",
 			AppArmorConvert: true,
 			SELinuxConvert:  true,
 			AppArmorMapNote: "≠ Subtracted",
