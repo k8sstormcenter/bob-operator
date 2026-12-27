@@ -34,6 +34,7 @@ import (
 	"github.com/kubescape/operator/objectcache"
 	"github.com/kubescape/operator/restapihandler"
 	"github.com/kubescape/operator/servicehandler"
+	"github.com/kubescape/operator/spocontroller"
 	"github.com/kubescape/operator/telemetry"
 	"github.com/kubescape/operator/utils"
 	"github.com/kubescape/operator/watcher"
@@ -237,6 +238,17 @@ func main() {
 			logger.L().Ctx(ctx).Fatal("failed to initialize node agent autoscaler", helpers.Error(err))
 		}
 		go autoscaler.Start(ctx)
+	}
+
+	spoConfig := operatorConfig.SPOControllerConfig()
+	if spoConfig.Enabled && k8sApi.DynamicClient != nil {
+		spoCtrl := spocontroller.NewController(
+			k8sApi.KubernetesClient,
+			k8sApi.DynamicClient,
+			spoConfig,
+			operatorConfig.SkipNamespace,
+		)
+		go spoCtrl.Start(ctx)
 	}
 
 	if operatorConfig.AdmissionControllerEnabled() {

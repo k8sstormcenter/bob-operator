@@ -193,6 +193,11 @@ func TestLoadConfig(t *testing.T) {
 						},
 					},
 				},
+				SPOController: SPOControllerConfig{
+					Enabled:           true,
+					ReconcileInterval: 15 * time.Second,
+					GCGracePeriod:     10 * time.Minute,
+				},
 			},
 		},
 	}

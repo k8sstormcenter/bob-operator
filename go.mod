@@ -22,6 +22,7 @@ require (
 	github.com/google/cel-go v0.30.0
 	github.com/google/uuid v1.6.0
 	github.com/goradd/maps v1.3.0
+	github.com/k8sstormcenter/sbob-go v0.9.3
 	github.com/kubescape/backend v0.0.37
 	github.com/kubescape/go-logger v0.0.35
 	github.com/kubescape/k8s-interface v0.0.231
@@ -265,7 +266,6 @@ require (
 	github.com/jinzhu/copier v0.4.0 // indirect
 	github.com/jmespath/go-jmespath v0.4.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
-	github.com/k8sstormcenter/sbob-go v0.9.0 // indirect
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/klauspost/pgzip v1.2.6 // indirect
 	github.com/kubescape/kubescape/v3 v3.0.4 // indirect
