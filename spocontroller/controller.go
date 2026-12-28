@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/k8sstormcenter/sbob-go/conventions"
@@ -123,6 +124,7 @@ type Controller struct {
 	cfg           config.SPOControllerConfig
 	skipNamespace func(string) bool
 	now           func() time.Time
+	stepMu        sync.Mutex
 }
 
 func NewController(
@@ -184,6 +186,8 @@ func (c *Controller) runTick(ctx context.Context) {
 }
 
 func (c *Controller) Step(ctx context.Context) (TickResult, error) {
+	c.stepMu.Lock()
+	defer c.stepMu.Unlock()
 	hasAA, aaErr := c.resourceServed(ctx, AppArmorProfileGVR)
 	if aaErr != nil {
 		return TickResult{}, aaErr
@@ -1215,10 +1219,12 @@ func parseAttachmentSpec(obj *unstructured.Unstructured) (AttachmentSpec, error)
 		mode = "Complain"
 	case "enforce":
 		mode = "Enforce"
+	case "off":
+		mode = "Off"
 	default:
-		return AttachmentSpec{}, fmt.Errorf("unsupported attachment mode %q: want Complain or Enforce", rawMode)
+		return AttachmentSpec{}, fmt.Errorf("unsupported attachment mode %q: want Complain, Enforce, or Off", rawMode)
 	}
-	if strings.TrimSpace(wlName) == "" || strings.TrimSpace(ct) == "" || strings.TrimSpace(prof) == "" {
+	if strings.TrimSpace(wlName) == "" || strings.TrimSpace(ct) == "" || (mode != "Off" && strings.TrimSpace(prof) == "") {
 		return AttachmentSpec{}, fmt.Errorf("spec requires workloadRef.name, container, and localhostProfile")
 	}
 	var canonDigest string
@@ -1408,6 +1414,32 @@ func (c *Controller) applyValidatedAttachment(
 	}
 	if targetCtr == nil {
 		return blockedOutcome(ns, attName, fmt.Sprintf("container %s not found in %s/%s/%s", spec.Container, ns, spec.WorkloadKind, spec.WorkloadName)), nil
+	}
+
+	if spec.Mode == "Off" {
+		hasAttached := targetCtr.SecurityContext != nil &&
+			(targetCtr.SecurityContext.AppArmorProfile != nil || targetCtr.SecurityContext.SELinuxOptions != nil)
+		if !hasAttached {
+			return AttachmentOutcome{
+				Namespace:   ns,
+				Name:        attName,
+				Phase:       "Applied",
+				AppliedMode: "Off",
+				Patched:     false,
+				Message:     "container already has LSM detached",
+			}, nil
+		}
+		if err := detachContainerLSM(ctx, patchFn, spec.Container); err != nil {
+			return AttachmentOutcome{}, fmt.Errorf("detaching LSM on %s/%s/%s container %s: %w", ns, spec.WorkloadKind, spec.WorkloadName, spec.Container, err)
+		}
+		return AttachmentOutcome{
+			Namespace:   ns,
+			Name:        attName,
+			Phase:       "Applied",
+			AppliedMode: "Off",
+			Patched:     true,
+			Message:     fmt.Sprintf("detached LSM profile from container %s", spec.Container),
+		}, nil
 	}
 
 	wl := boundWorkload{ns: ns, kind: spec.WorkloadKind, name: spec.WorkloadName, template: tpl}
@@ -1673,6 +1705,25 @@ func patchContainerSELinux(ctx context.Context, patchFn workloadPatcher, ctrName
 	}
 	if curBind == "" && bindVal != "" {
 		tplMap["metadata"] = map[string]any{"labels": map[string]string{BindingLabel: bindVal}}
+	}
+	raw, err := json.Marshal(map[string]any{"spec": map[string]any{"template": tplMap}})
+	if err != nil {
+		return err
+	}
+	return patchFn(ctx, types.StrategicMergePatchType, raw)
+}
+
+func detachContainerLSM(ctx context.Context, patchFn workloadPatcher, ctrName string) error {
+	tplMap := map[string]any{
+		"spec": map[string]any{
+			"containers": []map[string]any{{
+				"name": ctrName,
+				"securityContext": map[string]any{
+					"appArmorProfile": nil,
+					"seLinuxOptions":  nil,
+				},
+			}},
+		},
 	}
 	raw, err := json.Marshal(map[string]any{"spec": map[string]any{"template": tplMap}})
 	if err != nil {

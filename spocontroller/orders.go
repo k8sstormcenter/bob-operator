@@ -1,0 +1,501 @@
+package spocontroller
+
+import (
+	"context"
+	"net"
+	"strings"
+
+	"github.com/k8sstormcenter/sbob-go/conventions"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	_ "google.golang.org/grpc/encoding/gzip"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/yaml"
+)
+
+const (
+	LSMOrderMetricName  = "sbob.lsm.order"
+	LSMClientHeader     = "x-sbob-lsm-client"
+	LSMClientHeaderVal  = "pixie-carnot-otel"
+	AnnotationRequested = "sbob.k8sstormcenter.io/requested-by"
+)
+
+type LSMOrder struct {
+	Op                   string
+	Namespace            string
+	WorkloadKind         string
+	WorkloadName         string
+	Container            string
+	Mode                 string
+	LocalhostProfile     string
+	ExpectedSpecChecksum string
+	ExpectedImageDigest  string
+	OverlayYAML          string
+	RequestedBy          string
+}
+
+type OrderServer struct {
+	colmetricspb.UnimplementedMetricsServiceServer
+	ctrl *Controller
+}
+
+func NewOrderGRPCServer(ctrl *Controller) *grpc.Server {
+	srv := grpc.NewServer(grpc.MaxRecvMsgSize(4 << 20))
+	colmetricspb.RegisterMetricsServiceServer(srv, &OrderServer{ctrl: ctrl})
+	return srv
+}
+
+func (s *OrderServer) Export(ctx context.Context, req *colmetricspb.ExportMetricsServiceRequest) (*colmetricspb.ExportMetricsServiceResponse, error) {
+	if s == nil || s.ctrl == nil {
+		return nil, status.Error(codes.Unavailable, "SPO LSM controller is not initialized")
+	}
+	if err := s.authorizeCaller(ctx); err != nil {
+		return nil, err
+	}
+	orders := extractOrdersFromRequest(req)
+	if len(orders) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "no sbob.lsm.order data points found in request")
+	}
+	for _, ord := range orders {
+		if err := s.ctrl.ExecuteOrder(ctx, ord); err != nil {
+			return nil, err
+		}
+	}
+	return &colmetricspb.ExportMetricsServiceResponse{}, nil
+}
+
+func (s *OrderServer) authorizeCaller(ctx context.Context) error {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return status.Error(codes.PermissionDenied, "missing gRPC metadata")
+	}
+	vals := md.Get(LSMClientHeader)
+	headerOK := false
+	for _, v := range vals {
+		if strings.TrimSpace(v) == LSMClientHeaderVal {
+			headerOK = true
+			break
+		}
+	}
+	if !headerOK {
+		return status.Errorf(codes.PermissionDenied, "missing or invalid %s header", LSMClientHeader)
+	}
+
+	p, ok := peer.FromContext(ctx)
+	if !ok || p.Addr == nil {
+		return status.Error(codes.PermissionDenied, "missing peer address")
+	}
+	remoteIP := extractIPString(p.Addr.String())
+	if remoteIP == "" {
+		return status.Error(codes.PermissionDenied, "invalid peer address")
+	}
+	if ip := net.ParseIP(remoteIP); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+
+	if s.ctrl.k8s == nil {
+		return status.Error(codes.Unavailable, "kubernetes client unavailable")
+	}
+	pods, err := s.ctrl.k8s.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return status.Errorf(codes.Internal, "verifying caller pod identity: %v", err)
+	}
+	hasVizier := false
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp != nil || !isVizierQueryPod(pod) {
+			continue
+		}
+		hasVizier = true
+		if pod.Status.PodIP == remoteIP {
+			return nil
+		}
+		for _, pip := range pod.Status.PodIPs {
+			if pip.IP == remoteIP {
+				return nil
+			}
+		}
+	}
+	if hasVizier {
+		nodes, nErr := s.ctrl.k8s.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+		if nErr == nil && nodes != nil {
+			for i := range nodes.Items {
+				for _, addr := range nodes.Items[i].Status.Addresses {
+					if (addr.Type == corev1.NodeInternalIP || addr.Type == corev1.NodeExternalIP) && addr.Address == remoteIP {
+						return nil
+					}
+				}
+			}
+		}
+	}
+	return status.Errorf(codes.PermissionDenied, "caller IP %s is not an authorized Vizier pod", remoteIP)
+}
+
+func extractIPString(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(addr, "[]")
+}
+
+func isVizierQueryPod(pod *corev1.Pod) bool {
+	switch pod.Namespace {
+	case "pl", "px-operator", "kube-system":
+	default:
+		return false
+	}
+	name := strings.ToLower(pod.Name)
+	for _, prefix := range []string{"kelvin", "vizier-pem", "vizier-query-broker", "pem-direct", "standalone-pem"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	for _, lbl := range []string{pod.Labels["name"], pod.Labels["app"], pod.Labels["component"]} {
+		lv := strings.ToLower(strings.TrimSpace(lbl))
+		if lv == "kelvin" || lv == "vizier-pem" || lv == "vizier-query-broker" || lv == "pem-direct" || lv == "standalone-pem" {
+			return true
+		}
+	}
+	return false
+}
+
+func extractOrdersFromRequest(req *colmetricspb.ExportMetricsServiceRequest) []LSMOrder {
+	if req == nil {
+		return nil
+	}
+	var out []LSMOrder
+	for _, rm := range req.GetResourceMetrics() {
+		for _, sm := range rm.GetScopeMetrics() {
+			for _, m := range sm.GetMetrics() {
+				if m.GetName() != LSMOrderMetricName {
+					continue
+				}
+				gauge := m.GetGauge()
+				if gauge == nil {
+					continue
+				}
+				for _, dp := range gauge.GetDataPoints() {
+					attrs := kvMap(dp.GetAttributes())
+					if attrs["op"] == "" {
+						continue
+					}
+					out = append(out, LSMOrder{
+						Op:                   strings.TrimSpace(attrs["op"]),
+						Namespace:            strings.TrimSpace(attrs["namespace"]),
+						WorkloadKind:         strings.TrimSpace(attrs["workload_kind"]),
+						WorkloadName:         strings.TrimSpace(attrs["workload_name"]),
+						Container:            strings.TrimSpace(attrs["container"]),
+						Mode:                 strings.TrimSpace(attrs["mode"]),
+						LocalhostProfile:     strings.TrimSpace(attrs["localhost_profile"]),
+						ExpectedSpecChecksum: strings.TrimSpace(attrs["expected_spec_checksum"]),
+						ExpectedImageDigest:  strings.TrimSpace(attrs["expected_image_digest"]),
+						OverlayYAML:          attrs["overlay_yaml"],
+						RequestedBy:          strings.TrimSpace(attrs["requested_by"]),
+					})
+				}
+			}
+		}
+	}
+	return out
+}
+
+func kvMap(kvs []*commonpb.KeyValue) map[string]string {
+	m := make(map[string]string, len(kvs))
+	for _, kv := range kvs {
+		if kv == nil || kv.GetValue() == nil {
+			continue
+		}
+		switch v := kv.GetValue().GetValue().(type) {
+		case *commonpb.AnyValue_StringValue:
+			m[kv.GetKey()] = v.StringValue
+		case *commonpb.AnyValue_BytesValue:
+			m[kv.GetKey()] = string(v.BytesValue)
+		}
+	}
+	return m
+}
+
+func (c *Controller) ExecuteOrder(ctx context.Context, ord LSMOrder) error {
+	if c == nil || c.k8s == nil || c.dyn == nil {
+		return status.Error(codes.Unavailable, "SPO LSM controller is not initialized")
+	}
+	ns := strings.TrimSpace(ord.Namespace)
+	if ns == "" {
+		return status.Error(codes.InvalidArgument, "namespace is required")
+	}
+	excluded := DefaultExcludedNamespaces()
+	if excluded[ns] || (c.skipNamespace != nil && c.skipNamespace(ns)) {
+		return status.Errorf(codes.InvalidArgument, "namespace %s is excluded from LSM management", ns)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(ord.Op)) {
+	case "switch_mode":
+		return c.executeSwitchModeOrder(ctx, ns, ord)
+	case "apply_overlay":
+		return c.executeApplyOverlayOrder(ctx, ns, ord)
+	default:
+		return status.Errorf(codes.InvalidArgument, "unsupported LSM order op %q", ord.Op)
+	}
+}
+
+func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord LSMOrder) error {
+	canonKind, err := canonicalWorkloadKind(ord.WorkloadKind)
+	if err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	wlName := strings.TrimSpace(ord.WorkloadName)
+	ctr := strings.TrimSpace(ord.Container)
+	if wlName == "" || ctr == "" {
+		return status.Error(codes.InvalidArgument, "workload_name and container are required")
+	}
+	var mode, displayKind string
+	switch strings.ToLower(strings.TrimSpace(ord.Mode)) {
+	case "complain":
+		mode = "Complain"
+	case "enforce", "block":
+		mode = "Enforce"
+	case "off":
+		mode = "Off"
+	default:
+		return status.Errorf(codes.InvalidArgument, "unsupported target mode %q", ord.Mode)
+	}
+	switch canonKind {
+	case "deployment":
+		displayKind = "Deployment"
+	case "statefulset":
+		displayKind = "StatefulSet"
+	case "daemonset":
+		displayKind = "DaemonSet"
+	}
+
+	attName := wlName + "-" + ctr
+	if mode == "Off" {
+		tpl, patchFn, gErr := c.getWorkloadAccessor(ctx, ns, canonKind, wlName)
+		if gErr != nil {
+			return status.Errorf(codes.NotFound, "%v", gErr)
+		}
+		foundCtr := false
+		hasAttached := false
+		for i := range tpl.Spec.Containers {
+			if tpl.Spec.Containers[i].Name == ctr {
+				foundCtr = true
+				sc := tpl.Spec.Containers[i].SecurityContext
+				hasAttached = sc != nil && (sc.AppArmorProfile != nil || sc.SELinuxOptions != nil)
+				break
+			}
+		}
+		if !foundCtr {
+			return status.Errorf(codes.NotFound, "container %s not found in %s/%s/%s", ctr, ns, canonKind, wlName)
+		}
+		if hasAttached {
+			if pErr := detachContainerLSM(ctx, patchFn, ctr); pErr != nil {
+				return status.Errorf(codes.Internal, "detaching LSM from %s/%s/%s: %v", ns, canonKind, wlName, pErr)
+			}
+		}
+		if dErr := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns).Delete(ctx, attName, metav1.DeleteOptions{}); dErr != nil && !apierrors.IsNotFound(dErr) {
+			return status.Errorf(codes.Internal, "deleting AppArmorAttachment %s/%s: %v", ns, attName, dErr)
+		}
+		if _, sErr := c.Step(ctx); sErr != nil {
+			logger.L().Ctx(ctx).Warning("post-detach reconcile tick warning", helpers.Error(sErr))
+		}
+		logger.L().Info("executed LSM detach order",
+			helpers.String("namespace", ns),
+			helpers.String("workload", canonKind+"/"+wlName),
+			helpers.String("container", ctr))
+		return nil
+	}
+
+	prof := strings.TrimSpace(ord.LocalhostProfile)
+	if prof == "" {
+		return status.Error(codes.InvalidArgument, "localhost_profile is required for Complain or Enforce mode")
+	}
+	specMap := map[string]any{
+		"workloadRef": map[string]any{
+			"kind": displayKind,
+			"name": wlName,
+		},
+		"container":        ctr,
+		"mode":             mode,
+		"localhostProfile": prof,
+	}
+	if ord.ExpectedSpecChecksum != "" {
+		specMap["expectedSpecChecksum"] = ord.ExpectedSpecChecksum
+	}
+	if ord.ExpectedImageDigest != "" {
+		canonDigest := CanonicalImageDigest(ord.ExpectedImageDigest)
+		if canonDigest == "" {
+			return status.Errorf(codes.InvalidArgument, "invalid expected_image_digest %q", ord.ExpectedImageDigest)
+		}
+		specMap["expectedImageDigest"] = canonDigest
+	}
+
+	actor := ord.RequestedBy
+	if actor == "" {
+		actor = "pixie-ui"
+	}
+	attClient := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns)
+	existing, gErr := attClient.Get(ctx, attName, metav1.GetOptions{})
+	if apierrors.IsNotFound(gErr) {
+		u := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": AppArmorAttachmentGVR.Group + "/" + AppArmorAttachmentGVR.Version,
+				"kind":       "AppArmorAttachment",
+				"metadata": map[string]any{
+					"name":      attName,
+					"namespace": ns,
+					"annotations": map[string]any{
+						AnnotationRequested: actor,
+					},
+				},
+				"spec": specMap,
+			},
+		}
+		if _, cErr := attClient.Create(ctx, u, metav1.CreateOptions{}); cErr != nil {
+			return status.Errorf(codes.Internal, "creating AppArmorAttachment %s/%s: %v", ns, attName, cErr)
+		}
+	} else if gErr != nil {
+		return status.Errorf(codes.Internal, "getting AppArmorAttachment %s/%s: %v", ns, attName, gErr)
+	} else {
+		cp := existing.DeepCopy()
+		ann := cp.GetAnnotations()
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		ann[AnnotationRequested] = actor
+		cp.SetAnnotations(ann)
+		cp.Object["spec"] = specMap
+		if _, uErr := attClient.Update(ctx, cp, metav1.UpdateOptions{}); uErr != nil {
+			return status.Errorf(codes.Internal, "updating AppArmorAttachment %s/%s: %v", ns, attName, uErr)
+		}
+	}
+
+	res, sErr := c.Step(ctx)
+	if sErr != nil {
+		return status.Errorf(codes.Internal, "reconciling attachment %s/%s: %v", ns, attName, sErr)
+	}
+	for _, out := range res.Attachments {
+		if out.Namespace == ns && out.Name == attName {
+			if out.Phase == "Blocked" || out.Phase == "Error" {
+				return status.Errorf(codes.FailedPrecondition, "%s", out.Message)
+			}
+			logger.L().Info("executed LSM mode switch order",
+				helpers.String("namespace", ns),
+				helpers.String("attachment", attName),
+				helpers.String("mode", mode),
+				helpers.String("profile", out.AppliedProfile))
+			return nil
+		}
+	}
+	return nil
+}
+
+func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, ord LSMOrder) error {
+	wlName := strings.TrimSpace(ord.WorkloadName)
+	ctr := strings.TrimSpace(ord.Container)
+	if wlName == "" || ctr == "" {
+		return status.Error(codes.InvalidArgument, "workload_name and container are required")
+	}
+	overlayName := wlName + "-" + ctr + "-lsm-overlay"
+	rpClient := c.dyn.Resource(RuntimeProfileGVR).Namespace(ns)
+
+	trimmedYAML := strings.TrimSpace(ord.OverlayYAML)
+	if trimmedYAML == "" {
+		if dErr := rpClient.Delete(ctx, overlayName, metav1.DeleteOptions{}); dErr != nil && !apierrors.IsNotFound(dErr) {
+			return status.Errorf(codes.Internal, "deleting overlay RuntimeProfile %s/%s: %v", ns, overlayName, dErr)
+		}
+		if _, sErr := c.Step(ctx); sErr != nil {
+			return status.Errorf(codes.Internal, "reconciling after overlay delete %s/%s: %v", ns, overlayName, sErr)
+		}
+		return nil
+	}
+
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(trimmedYAML), &parsed); err != nil {
+		return status.Errorf(codes.InvalidArgument, "invalid overlay YAML: %v", err)
+	}
+	if parsed == nil {
+		return status.Error(codes.InvalidArgument, "empty overlay YAML object")
+	}
+	specObj, ok := parsed["spec"].(map[string]any)
+	if !ok {
+		return status.Error(codes.InvalidArgument, "overlay YAML requires a spec map")
+	}
+	actor := ord.RequestedBy
+	if actor == "" {
+		actor = "pixie-ui"
+	}
+
+	existing, gErr := rpClient.Get(ctx, overlayName, metav1.GetOptions{})
+	if apierrors.IsNotFound(gErr) {
+		u := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": RuntimeProfileGVR.Group + "/" + RuntimeProfileGVR.Version,
+				"kind":       "RuntimeProfile",
+				"metadata": map[string]any{
+					"name":      overlayName,
+					"namespace": ns,
+					"labels": map[string]any{
+						conventions.LabelFragmentClass: conventions.ValueFragmentClassOverlay,
+					},
+					"annotations": map[string]any{
+						conventions.AnnotationManagedBy: conventions.ValueManagedByUser,
+						AnnotationRequested:             actor,
+					},
+				},
+				"spec": specObj,
+			},
+		}
+		if _, err := parseRuntimeProfileUnstructured(u); err != nil {
+			return status.Errorf(codes.InvalidArgument, "validating overlay RuntimeProfile: %v", err)
+		}
+		if _, cErr := rpClient.Create(ctx, u, metav1.CreateOptions{}); cErr != nil {
+			return status.Errorf(codes.Internal, "creating overlay RuntimeProfile %s/%s: %v", ns, overlayName, cErr)
+		}
+	} else if gErr != nil {
+		return status.Errorf(codes.Internal, "getting overlay RuntimeProfile %s/%s: %v", ns, overlayName, gErr)
+	} else {
+		cp := existing.DeepCopy()
+		lbl := cp.GetLabels()
+		if lbl == nil {
+			lbl = map[string]string{}
+		}
+		lbl[conventions.LabelFragmentClass] = conventions.ValueFragmentClassOverlay
+		cp.SetLabels(lbl)
+		ann := cp.GetAnnotations()
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		ann[conventions.AnnotationManagedBy] = conventions.ValueManagedByUser
+		ann[AnnotationRequested] = actor
+		cp.SetAnnotations(ann)
+		cp.Object["spec"] = specObj
+		if _, err := parseRuntimeProfileUnstructured(cp); err != nil {
+			return status.Errorf(codes.InvalidArgument, "validating updated overlay RuntimeProfile: %v", err)
+		}
+		if _, uErr := rpClient.Update(ctx, cp, metav1.UpdateOptions{}); uErr != nil {
+			return status.Errorf(codes.Internal, "updating overlay RuntimeProfile %s/%s: %v", ns, overlayName, uErr)
+		}
+	}
+
+	res, sErr := c.Step(ctx)
+	if sErr != nil {
+		return status.Errorf(codes.Internal, "reconciling after overlay apply %s/%s: %v", ns, overlayName, sErr)
+	}
+	if len(res.StageErrors) > 0 {
+		return status.Errorf(codes.Internal, "staging profiles with overlay %s/%s: %s", ns, overlayName, strings.Join(res.StageErrors, "; "))
+	}
+	logger.L().Info("executed LSM overlay apply order",
+		helpers.String("namespace", ns),
+		helpers.String("overlay", overlayName))
+	return nil
+}
