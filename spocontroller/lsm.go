@@ -513,8 +513,13 @@ func BuildAppArmorUnstructured(m *Model, id ProfileIdentity, name string, compla
 		mode = "Complain"
 	}
 	anns := copyStringMap(id.Annotations)
-	anns[annEnforceOverlapWarnings] = buildOverlapLinesJSON(m, buckets)
-	anns[annSubtractUnexpressedCount] = strconv.Itoa(len(m.DenyExecs) + len(m.DenyFiles) + len(m.DenyCapabilities))
+	warnings := computeSubtractAllowOverlaps(m, buckets, false)
+	enforceDiffs := computeEnforceDifferences(m, buckets, false)
+	anns[annEnforceOverlapWarnings] = buildOverlapLinesJSON(m, buckets, warnings)
+	anns[annNotExpressedCount] = strconv.Itoa(len(m.Listen) + len(m.Connect))
+	anns[annSubtractUnexpressedCount] = strconv.Itoa(len(m.DenyExecs) + len(m.DenyFiles) + unexpressedAppArmorPortSubtracts(m))
+	anns[annSubtractOverlappingAllowCnt] = strconv.Itoa(len(warnings))
+	anns[annEnforceDifferencesSummary] = marshalStringSliceJSON(enforceDiffs)
 
 	obj := &unstructured.Unstructured{
 		Object: map[string]any{
@@ -540,9 +545,13 @@ func BuildSELinuxUnstructured(m *Model, id ProfileIdentity, crName string, compl
 		return nil, err
 	}
 	anns := copyStringMap(id.Annotations)
-	anns[annEnforceOverlapWarnings] = buildOverlapLinesJSON(m, buckets)
-	anns[annNotExpressedCount] = strconv.Itoa(len(m.Execs) + len(m.Files))
-	anns[annSubtractUnexpressedCount] = strconv.Itoa(len(m.DenyExecs) + len(m.DenyFiles) + len(m.DenyCapabilities))
+	warnings := computeSubtractAllowOverlaps(m, buckets, true)
+	enforceDiffs := computeEnforceDifferences(m, buckets, true)
+	anns[annEnforceOverlapWarnings] = buildOverlapLinesJSON(m, buckets, warnings)
+	anns[annNotExpressedCount] = strconv.Itoa(len(m.Execs) + len(m.Files) + countUDPEgressPorts(m.Connect))
+	anns[annSubtractUnexpressedCount] = strconv.Itoa(len(m.DenyExecs) + len(m.DenyFiles) + countUDPEgressPorts(m.DenyConnect))
+	anns[annSubtractOverlappingAllowCnt] = strconv.Itoa(len(warnings))
+	anns[annEnforceDifferencesSummary] = marshalStringSliceJSON(enforceDiffs)
 
 	mode := "Enforcing"
 	if complain {
@@ -660,7 +669,7 @@ func defaultSELinuxPortType(n int32) string {
 	}
 }
 
-func buildOverlapLinesJSON(m *Model, b spoBuckets) string {
+func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 	var lines []lsmProfileLine
 	for i, p := range b.execs {
 		lines = append(lines, lsmProfileLine{
@@ -806,7 +815,7 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets) string {
 			ID:              fmt.Sprintf("listen-%d", i),
 			Dimension:       "port",
 			InSBOB:          true,
-			SBOBSyntax:      fmt.Sprintf("port: %s/%d", p.Protocol, p.Number),
+			SBOBSyntax:      fmt.Sprintf("port: %s listen :%d", p.Protocol, p.Number),
 			AppArmorSyntax:  "network inet " + p.Protocol + ",",
 			SELinuxSyntax:   fmt.Sprintf("(allow process %s (%s (name_bind)))", t, cls),
 			AppArmorConvert: true,
@@ -815,8 +824,39 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets) string {
 			SELinuxMapNote:  "= Match",
 		})
 	}
+	for i, p := range m.DenyListen {
+		t := defaultSELinuxPortType(p.Number)
+		cls := "tcp_socket"
+		if p.Protocol == "udp" {
+			cls = "udp_socket"
+		}
+		lines = append(lines, lsmProfileLine{
+			ID:              fmt.Sprintf("sub-listen-%d", i),
+			Dimension:       "port",
+			InSBOB:          false,
+			SBOBSyntax:      fmt.Sprintf("port: %s listen :%d", p.Protocol, p.Number),
+			AppArmorSyntax:  "network inet " + p.Protocol + ",",
+			SELinuxSyntax:   fmt.Sprintf("(allow process %s (%s (name_bind)))", t, cls),
+			AppArmorConvert: true,
+			SELinuxConvert:  true,
+			AppArmorMapNote: "≠ Subtracted",
+			SELinuxMapNote:  "≠ Subtracted",
+		})
+	}
 	for i, p := range m.Connect {
 		if p.Protocol != "tcp" {
+			lines = append(lines, lsmProfileLine{
+				ID:              fmt.Sprintf("connect-%d", i),
+				Dimension:       "port",
+				InSBOB:          true,
+				SBOBSyntax:      fmt.Sprintf("port: %s connect :%d", p.Protocol, p.Number),
+				AppArmorSyntax:  "network inet " + p.Protocol + ",",
+				SELinuxSyntax:   "—",
+				AppArmorConvert: true,
+				SELinuxConvert:  false,
+				AppArmorMapNote: "≠ Coarse (proto-wide)",
+				SELinuxMapNote:  "AppArmor-only (UDP connect)",
+			})
 			continue
 		}
 		t := defaultSELinuxPortType(p.Number)
@@ -824,7 +864,7 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets) string {
 			ID:              fmt.Sprintf("connect-%d", i),
 			Dimension:       "port",
 			InSBOB:          true,
-			SBOBSyntax:      fmt.Sprintf("port: %s/%d", p.Protocol, p.Number),
+			SBOBSyntax:      fmt.Sprintf("port: %s connect :%d", p.Protocol, p.Number),
 			AppArmorSyntax:  "network inet tcp,",
 			SELinuxSyntax:   fmt.Sprintf("(allow process %s (tcp_socket (name_connect)))", t),
 			AppArmorConvert: true,
@@ -833,11 +873,45 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets) string {
 			SELinuxMapNote:  "= Match",
 		})
 	}
+	for i, p := range m.DenyConnect {
+		if p.Protocol != "tcp" {
+			lines = append(lines, lsmProfileLine{
+				ID:              fmt.Sprintf("sub-connect-%d", i),
+				Dimension:       "port",
+				InSBOB:          false,
+				SBOBSyntax:      fmt.Sprintf("port: %s connect :%d", p.Protocol, p.Number),
+				AppArmorSyntax:  "network inet " + p.Protocol + ",",
+				SELinuxSyntax:   "—",
+				AppArmorConvert: true,
+				SELinuxConvert:  false,
+				AppArmorMapNote: "≠ Subtracted",
+				SELinuxMapNote:  "AppArmor-only (UDP connect)",
+			})
+			continue
+		}
+		t := defaultSELinuxPortType(p.Number)
+		lines = append(lines, lsmProfileLine{
+			ID:              fmt.Sprintf("sub-connect-%d", i),
+			Dimension:       "port",
+			InSBOB:          false,
+			SBOBSyntax:      fmt.Sprintf("port: %s connect :%d", p.Protocol, p.Number),
+			AppArmorSyntax:  "network inet tcp,",
+			SELinuxSyntax:   fmt.Sprintf("(allow process %s (tcp_socket (name_connect)))", t),
+			AppArmorConvert: true,
+			SELinuxConvert:  true,
+			AppArmorMapNote: "≠ Subtracted",
+			SELinuxMapNote:  "≠ Subtracted",
+		})
+	}
+	wOut := warnings
+	if wOut == nil {
+		wOut = []string{}
+	}
 	payload := struct {
 		Warnings []string         `json:"warnings"`
 		Lines    []lsmProfileLine `json:"lines"`
 	}{
-		Warnings: []string{},
+		Warnings: wOut,
 		Lines:    lines,
 	}
 	raw, err := json.Marshal(payload)
@@ -1164,6 +1238,367 @@ func copyStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
 		out[k] = v
+	}
+	return out
+}
+
+func marshalStringSliceJSON(in []string) string {
+	if len(in) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+func countUDPEgressPorts(ports []Port) int {
+	n := 0
+	for _, p := range ports {
+		if p.Protocol != "tcp" {
+			n++
+		}
+	}
+	return n
+}
+
+func unexpressedAppArmorPortSubtracts(m *Model) int {
+	n := 0
+	for _, p := range m.DenyListen {
+		if hasProto(m, p.Protocol) {
+			n++
+		}
+	}
+	for _, p := range m.DenyConnect {
+		if hasProto(m, p.Protocol) {
+			n++
+		}
+	}
+	return n
+}
+
+type namedPathGroup struct {
+	name  string
+	paths []string
+}
+
+func computeSubtractAllowOverlaps(m *Model, b spoBuckets, isSELinux bool) []string {
+	var out []string
+	if isSELinux {
+		for _, dp := range m.DenyListen {
+			dt := defaultSELinuxPortType(dp.Number)
+			for _, ap := range m.Listen {
+				if ap.Protocol == dp.Protocol && defaultSELinuxPortType(ap.Number) == dt {
+					out = append(out, fmt.Sprintf("subtract port %s listen :%d shares SELinux type %s with allowed port :%d", dp.Protocol, dp.Number, dt, ap.Number))
+					break
+				}
+			}
+		}
+		for _, dp := range m.DenyConnect {
+			if dp.Protocol != "tcp" {
+				continue
+			}
+			dt := defaultSELinuxPortType(dp.Number)
+			for _, ap := range m.Connect {
+				if ap.Protocol == "tcp" && defaultSELinuxPortType(ap.Number) == dt {
+					out = append(out, fmt.Sprintf("subtract port tcp connect :%d shares SELinux type %s with allowed port :%d", dp.Number, dt, ap.Number))
+					break
+				}
+			}
+		}
+		return out
+	}
+
+	for _, subExec := range m.DenyExecs {
+		if hits := matchingSPOGlobs(subExec, b.execs); len(hits) > 0 {
+			out = append(out, fmt.Sprintf("subtract exec %s overlaps allowedExecutables (%s)", subExec, strings.Join(hits, ", ")))
+		}
+	}
+	groups := []namedPathGroup{
+		{"readWritePaths", b.readWrite},
+		{"writeOnlyPaths", b.writeOnly},
+		{"allowedExecutables", b.execs},
+		{"readOnlyPaths", b.readOnly},
+		{"allowedLibraries", b.libs},
+	}
+	for _, subFile := range m.DenyFiles {
+		if hits := matchingNamedGroups(subFile, groups); len(hits) > 0 {
+			out = append(out, fmt.Sprintf("subtract file %s overlaps %s", subFile, strings.Join(hits, ", ")))
+		}
+	}
+	for _, dp := range m.DenyListen {
+		if hasProto(m, dp.Protocol) {
+			out = append(out, fmt.Sprintf("subtract port %s listen :%d remains permitted by coarse AppArmor %s rule", dp.Protocol, dp.Number, dp.Protocol))
+		}
+	}
+	for _, dp := range m.DenyConnect {
+		if hasProto(m, dp.Protocol) {
+			out = append(out, fmt.Sprintf("subtract port %s connect :%d remains permitted by coarse AppArmor %s rule", dp.Protocol, dp.Number, dp.Protocol))
+		}
+	}
+	return out
+}
+
+func computeEnforceDifferences(m *Model, b spoBuckets, isSELinux bool) []string {
+	var out []string
+	if isSELinux {
+		if pathRules := len(m.Execs) + len(m.Files); pathRules > 0 {
+			out = append(out, fmt.Sprintf("%d SBoB exec/file rules are enforced by AppArmor only (SELinux enforces domain, capabilities, and ports)", pathRules))
+		}
+		return out
+	}
+	for _, ov := range spoDenyOverlaps(b) {
+		out = append(out, ov+" in Block mode")
+	}
+	if slices.Contains(m.Capabilities, "sys_rawio") {
+		out = append(out, "capability sys_rawio grants mount, remount, umount, /sbin/fsck, and /sbin/fsck.ext4")
+	}
+	return out
+}
+
+func matchingSPOGlobs(sbobPath string, globs []string) []string {
+	var hits []string
+	for _, g := range globs {
+		if sbobOverlapsSPOGlob(sbobPath, g) {
+			hits = append(hits, g)
+		}
+	}
+	return hits
+}
+
+func matchingNamedGroups(sbobPath string, groups []namedPathGroup) []string {
+	var hits []string
+	for _, grp := range groups {
+		for _, g := range matchingSPOGlobs(sbobPath, grp.paths) {
+			hits = append(hits, grp.name+" "+g)
+		}
+	}
+	return hits
+}
+
+func spoDenyOverlaps(b spoBuckets) []string {
+	checks := []struct {
+		field   string
+		paths   []string
+		allowed []namedPathGroup
+	}{
+		{
+			field:   "readOnlyPaths",
+			paths:   b.readOnly,
+			allowed: []namedPathGroup{{"writeOnlyPaths", b.writeOnly}, {"readWritePaths", b.readWrite}},
+		},
+		{
+			field: "writeOnlyPaths",
+			paths: b.writeOnly,
+			allowed: []namedPathGroup{
+				{"readOnlyPaths", b.readOnly},
+				{"readWritePaths", b.readWrite},
+				{"allowedExecutables", b.execs},
+				{"allowedLibraries", b.libs},
+			},
+		},
+	}
+	tokCache := map[string][]globTok{}
+	toks := func(g string) []globTok {
+		if t, ok := tokCache[g]; ok {
+			return t
+		}
+		t := parseSPOGlobTokens(g)
+		tokCache[g] = t
+		return t
+	}
+	var out []string
+	for _, c := range checks {
+		for _, denied := range c.paths {
+			dt := toks(denied)
+			for _, grp := range c.allowed {
+				for _, allowed := range grp.paths {
+					if tokensOverlap(dt, toks(allowed)) {
+						out = append(out, fmt.Sprintf("%s %s denies %s %s", c.field, denied, grp.name, allowed))
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+type tokKind uint8
+
+const (
+	tokLit tokKind = iota
+	tokSegOne
+	tokSegStar
+	tokAnyStar
+)
+
+type globTok struct {
+	kind tokKind
+	lit  byte
+}
+
+func parseSPOGlobTokens(glob string) []globTok {
+	var out []globTok
+	for i := 0; i < len(glob); i++ {
+		afterSlash := i > 0 && glob[i-1] == '/'
+		switch {
+		case strings.HasPrefix(glob[i:], "**"):
+			if afterSlash {
+				out = append(out, globTok{kind: tokSegOne}, globTok{kind: tokAnyStar})
+			} else {
+				out = append(out, globTok{kind: tokAnyStar})
+			}
+			i++
+		case glob[i] == '*':
+			if afterSlash {
+				out = append(out, globTok{kind: tokSegOne}, globTok{kind: tokSegStar})
+			} else {
+				out = append(out, globTok{kind: tokSegStar})
+			}
+		case glob[i] == '?':
+			out = append(out, globTok{kind: tokSegOne})
+		case strings.HasPrefix(glob[i:], "@{") && strings.Contains(glob[i:], "}"):
+			out = append(out, globTok{kind: tokSegStar})
+			i += strings.IndexByte(glob[i:], '}')
+		default:
+			out = append(out, globTok{kind: tokLit, lit: glob[i]})
+		}
+	}
+	return out
+}
+
+func parseSBoBVariants(path string) [][]globTok {
+	if path == "/" {
+		return [][]globTok{{{kind: tokLit, lit: '/'}}}
+	}
+	segs := strings.Split(path, "/")
+	variants := [][]globTok{nil}
+	for idx, s := range segs[1:] {
+		last := idx == len(segs)-2
+		switch {
+		case s == "*" && last:
+			variants = appendGlobToksAll(variants, globTok{kind: tokLit, lit: '/'}, globTok{kind: tokSegOne}, globTok{kind: tokAnyStar})
+		case s == "*":
+			var next [][]globTok
+			for _, v := range variants {
+				zero := slices.Clone(v)
+				many := append(slices.Clone(v), globTok{kind: tokLit, lit: '/'}, globTok{kind: tokSegOne}, globTok{kind: tokAnyStar})
+				next = append(next, zero, many)
+			}
+			variants = next
+		default:
+			parts := []string{s}
+			if !strings.Contains(s, dynWildcard+dynWildcard) {
+				parts = strings.Split(s, dynWildcard)
+			}
+			segToks := []globTok{{kind: tokLit, lit: '/'}}
+			for j, part := range parts {
+				if j > 0 {
+					segToks = append(segToks, globTok{kind: tokSegOne}, globTok{kind: tokSegStar})
+				}
+				for k := 0; k < len(part); k++ {
+					segToks = append(segToks, globTok{kind: tokLit, lit: part[k]})
+				}
+			}
+			variants = appendGlobToksAll(variants, segToks...)
+		}
+		if len(variants) > 32 {
+			variants = variants[:32]
+		}
+	}
+	for i := range variants {
+		if len(variants[i]) == 0 {
+			variants[i] = []globTok{{kind: tokLit, lit: '/'}}
+		}
+	}
+	return variants
+}
+
+func appendGlobToksAll(variants [][]globTok, extra ...globTok) [][]globTok {
+	out := make([][]globTok, 0, len(variants))
+	for _, v := range variants {
+		out = append(out, append(slices.Clone(v), extra...))
+	}
+	return out
+}
+
+func sbobOverlapsSPOGlob(sbobPath, spoGlob string) bool {
+	gt := parseSPOGlobTokens(spoGlob)
+	for _, st := range parseSBoBVariants(sbobPath) {
+		if tokensOverlap(st, gt) {
+			return true
+		}
+	}
+	return false
+}
+
+func tokensOverlap(a, b []globTok) bool {
+	na, nb := len(a), len(b)
+	stride := nb + 1
+	visited := make([]bool, (na+1)*stride)
+	type state struct{ i, j int }
+	queue := make([]state, 0, 64)
+	push := func(i, j int) {
+		idx := i*stride + j
+		if !visited[idx] {
+			visited[idx] = true
+			queue = append(queue, state{i, j})
+		}
+	}
+	push(0, 0)
+	for head := 0; head < len(queue); head++ {
+		i, j := queue[head].i, queue[head].j
+		if i == na && j == nb {
+			return true
+		}
+		if i < na && (a[i].kind == tokSegStar || a[i].kind == tokAnyStar) {
+			push(i+1, j)
+		}
+		if j < nb && (b[j].kind == tokSegStar || b[j].kind == tokAnyStar) {
+			push(i, j+1)
+		}
+		if i < na && j < nb {
+			for _, ch := range witnessBytes(a[i], b[j]) {
+				ni, okA := stepGlobTok(a[i], i, ch)
+				nj, okB := stepGlobTok(b[j], j, ch)
+				if okA && okB {
+					push(ni, nj)
+				}
+			}
+		}
+	}
+	return false
+}
+
+func stepGlobTok(t globTok, pos int, ch byte) (int, bool) {
+	switch t.kind {
+	case tokLit:
+		return pos + 1, ch == t.lit
+	case tokSegOne:
+		return pos + 1, ch != '/'
+	case tokSegStar:
+		return pos, ch != '/'
+	case tokAnyStar:
+		return pos, true
+	default:
+		return 0, false
+	}
+}
+
+func witnessBytes(ta, tb globTok) []byte {
+	out := []byte{'/'}
+	if ta.kind == tokLit && ta.lit != '/' {
+		out = append(out, ta.lit)
+	}
+	if tb.kind == tokLit && tb.lit != '/' && tb.lit != ta.lit {
+		out = append(out, tb.lit)
+	}
+	for _, w := range []byte{'a', 'b', 'c'} {
+		if !slices.Contains(out, w) {
+			out = append(out, w)
+			break
+		}
 	}
 	return out
 }

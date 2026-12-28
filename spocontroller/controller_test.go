@@ -703,3 +703,349 @@ func TestController_HydratesStrippedListSpecsViaGetFromAggregatedStorage(t *test
 	execs, _, _ := unstructured.NestedStringSlice(aaList.Items[0].Object, "spec", "abstract", "executable", "allowedExecutables")
 	assert.Contains(t, execs, "/usr/local/bin/redis-server", "must hydrate full spec via Get when aggregated storage strips spec on List")
 }
+
+func TestController_EnforceOverlapWarningsAndFourDimensionOverlay(t *testing.T) {
+	ctx := context.Background()
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "redis", Namespace: "demo"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{BindingLabel: "redis-sbob"}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "redis", Image: "redis:7.4"}},
+				},
+			},
+		},
+	}
+	rp := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "profiles.sbob/v1beta1",
+			"kind":       "RuntimeProfile",
+			"metadata": map[string]any{
+				"name":      "redis-sbob-redis",
+				"namespace": "demo",
+				"annotations": map[string]any{
+					conventions.AnnotationManagedBy: conventions.ValueManagedByUser,
+				},
+			},
+			"spec": map[string]any{
+				"execs": []any{
+					map[string]any{"path": "/bin/*"},
+					map[string]any{"path": "/usr/local/bin/redis-server"},
+				},
+				"opens": []any{
+					map[string]any{"path": "/etc/*", "flags": []any{"O_RDONLY"}},
+					map[string]any{"path": "/etc/redis/redis.conf", "flags": []any{"O_RDWR"}},
+				},
+				"capabilities": []any{"setgid", "setuid", "sys_rawio"},
+				"ingress": []any{
+					map[string]any{
+						"ports": []any{
+							map[string]any{"protocol": "TCP", "port": int64(6379)},
+							map[string]any{"protocol": "TCP", "port": int64(8080)},
+						},
+					},
+				},
+				"egress": []any{
+					map[string]any{
+						"ports": []any{
+							map[string]any{"protocol": "UDP", "port": int64(53)},
+							map[string]any{"protocol": "TCP", "port": int64(443)},
+						},
+					},
+				},
+			},
+		},
+	}
+	overlay := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "profiles.sbob/v1beta1",
+			"kind":       "RuntimeProfile",
+			"metadata": map[string]any{
+				"name":      "redis-redis-lsm-overlay",
+				"namespace": "demo",
+				"annotations": map[string]any{
+					conventions.AnnotationManagedBy: "user",
+				},
+			},
+			"spec": map[string]any{
+				"execs":        []any{"/usr/bin/uname"},
+				"files":        []any{map[string]any{"path": "/usr/lib/libz.so.1", "capabilities": []any{"mr"}}},
+				"capabilities": []any{"net_bind_service"},
+				"ports":        []any{"tcp connect :6380"},
+				"subtract": map[string]any{
+					"execs":        []any{map[string]any{"path": "/bin/sh"}},
+					"files":        []any{map[string]any{"path": "/etc/shadow"}},
+					"capabilities": []any{"setuid"},
+					"ports":        []any{"tcp listen :8080", "tcp connect :443"},
+				},
+			},
+		},
+	}
+
+	k8sClient := k8sfake.NewSimpleClientset(dep)
+	dynClient := newFakeDynamic(rp, overlay)
+	ctrl := NewController(k8sClient, dynClient, config.SPOControllerConfig{Enabled: true}, nil)
+
+	tick, err := ctrl.Step(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, tick.WorkloadsStaged)
+	assert.Empty(t, tick.StageErrors)
+
+	aaList, err := dynClient.Resource(AppArmorProfileGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, aaList.Items, 2)
+
+	aa := aaList.Items[0]
+	execs, _, _ := unstructured.NestedStringSlice(aa.Object, "spec", "abstract", "executable", "allowedExecutables")
+	assert.Contains(t, execs, "/usr/bin/uname")
+	libs, _, _ := unstructured.NestedStringSlice(aa.Object, "spec", "abstract", "executable", "allowedLibraries")
+	assert.Contains(t, libs, "/usr/lib/libz.so.1")
+	caps, _, _ := unstructured.NestedStringSlice(aa.Object, "spec", "abstract", "capability", "allowedCapabilities")
+	assert.Contains(t, caps, "net_bind_service")
+	assert.NotContains(t, caps, "setuid")
+
+	var aaPayload struct {
+		Warnings []string         `json:"warnings"`
+		Lines    []lsmProfileLine `json:"lines"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(aa.GetAnnotations()[annEnforceOverlapWarnings]), &aaPayload))
+	assert.Contains(t, aaPayload.Warnings, "subtract exec /bin/sh overlaps allowedExecutables (/bin/**)")
+	assert.Contains(t, aaPayload.Warnings, "subtract file /etc/shadow overlaps readOnlyPaths /etc/**")
+	assert.Contains(t, aaPayload.Warnings, "subtract port tcp listen :8080 remains permitted by coarse AppArmor tcp rule")
+
+	var aaDiffs []string
+	require.NoError(t, json.Unmarshal([]byte(aa.GetAnnotations()[annEnforceDifferencesSummary]), &aaDiffs))
+	assert.Contains(t, aaDiffs, "readOnlyPaths /etc/** denies readWritePaths /etc/redis/redis.conf in Block mode")
+	assert.Contains(t, aaDiffs, "capability sys_rawio grants mount, remount, umount, /sbin/fsck, and /sbin/fsck.ext4")
+	for _, msg := range append(aaPayload.Warnings, aaDiffs...) {
+		lower := strings.ToLower(msg)
+		assert.NotContains(t, lower, "spo")
+		assert.NotContains(t, lower, "telemetry")
+		assert.NotContains(t, lower, "safe")
+		assert.NotContains(t, lower, "ready")
+	}
+
+	hasDirectionalListen := false
+	hasSubListen := false
+	hasSubConnect := false
+	hasUDPConnect := false
+	for _, l := range aaPayload.Lines {
+		switch l.SBOBSyntax {
+		case "port: tcp listen :6379":
+			hasDirectionalListen = l.InSBOB
+		case "port: tcp listen :8080":
+			hasSubListen = !l.InSBOB && l.SELinuxMapNote == "≠ Subtracted"
+		case "port: tcp connect :443":
+			hasSubConnect = !l.InSBOB && l.SELinuxMapNote == "≠ Subtracted"
+		case "port: udp connect :53":
+			hasUDPConnect = l.InSBOB && !l.SELinuxConvert
+		}
+	}
+	assert.True(t, hasDirectionalListen, "expected directional tcp listen :6379 line")
+	assert.True(t, hasSubListen, "expected subtracted tcp listen :8080 line")
+	assert.True(t, hasSubConnect, "expected subtracted tcp connect :443 line")
+	assert.True(t, hasUDPConnect, "expected read-only udp connect :53 line")
+
+	selList, err := dynClient.Resource(SELinuxProfileGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, selList.Items, 2)
+	var selPayload struct {
+		Warnings []string `json:"warnings"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(selList.Items[0].GetAnnotations()[annEnforceOverlapWarnings]), &selPayload))
+	assert.Contains(t, selPayload.Warnings, "subtract port tcp listen :8080 shares SELinux type unreserved_port_t with allowed port :6379")
+}
+
+func TestController_BackfillsDriftedAppArmorAnnotationsIdempotently(t *testing.T) {
+	ctx := context.Background()
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "redis", Namespace: "demo"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{BindingLabel: "redis-sbob"}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "redis", Image: "redis:7.4"}},
+				},
+			},
+		},
+	}
+	rp := makeAuthoredRuntimeProfile("demo", "redis-sbob-redis")
+	k8sClient := k8sfake.NewSimpleClientset(dep)
+	dynClient := newFakeDynamic(rp)
+	ctrl := NewController(k8sClient, dynClient, config.SPOControllerConfig{Enabled: true, SPOVersion: "v1.1.3"}, nil)
+
+	_, err := ctrl.Step(ctx)
+	require.NoError(t, err)
+
+	aaList, err := dynClient.Resource(AppArmorProfileGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, aaList.Items, 2)
+
+	stale := aaList.Items[0].DeepCopy()
+	anns := stale.GetAnnotations()
+	delete(anns, annEnforceDifferencesSummary)
+	anns["spo.x-k8s.io/controller-note"] = "preserve-third-party"
+	stale.SetAnnotations(anns)
+	_, err = dynClient.Resource(AppArmorProfileGVR).Update(ctx, stale, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	dynClient.ClearActions()
+	_, err = ctrl.Step(ctx)
+	require.NoError(t, err)
+
+	refreshed, err := dynClient.Resource(AppArmorProfileGVR).Get(ctx, stale.GetName(), metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.NotEmpty(t, refreshed.GetAnnotations()[annEnforceDifferencesSummary])
+	assert.Equal(t, "preserve-third-party", refreshed.GetAnnotations()["spo.x-k8s.io/controller-note"])
+
+	dynClient.ClearActions()
+	_, err = ctrl.Step(ctx)
+	require.NoError(t, err)
+	for _, act := range dynClient.Actions() {
+		if act.GetResource() == AppArmorProfileGVR || act.GetResource() == SELinuxProfileGVR {
+			assert.NotEqual(t, "update", act.GetVerb(), "steady-state tick must not churn SPO profile updates")
+		}
+	}
+}
+
+func TestController_VerifiesReplicaSetOwnerReferenceAndReusesTickLists(t *testing.T) {
+	ctx := context.Background()
+	digestGood := "sha256:" + strings.Repeat("1", 64)
+	digestRogue := "sha256:" + strings.Repeat("9", 64)
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{BindingLabel: "web-sbob"}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "web", Image: "nginx:1.28"}},
+				},
+			},
+		},
+	}
+	ownedRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-6b7f8c9d4",
+			Namespace: "demo",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "Deployment",
+				Name:       "web",
+			}},
+		},
+	}
+	standaloneRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-standalone",
+			Namespace: "demo",
+		},
+	}
+	goodPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-6b7f8c9d4-aaaaa",
+			Namespace: "demo",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "web-6b7f8c9d4",
+			}},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:1.28"}}},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:    "web",
+				Image:   "nginx:1.28",
+				ImageID: "containerd://nginx@" + digestGood,
+			}},
+		},
+	}
+	roguePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-standalone-bbbbb",
+			Namespace: "demo",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "web-standalone",
+			}},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:1.28"}}},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:    "web",
+				Image:   "nginx:1.28",
+				ImageID: "containerd://nginx@" + digestRogue,
+			}},
+		},
+	}
+
+	rp := makeAuthoredRuntimeProfile("demo", "web-sbob-web")
+	k8sClient := k8sfake.NewSimpleClientset(dep, ownedRS, standaloneRS, goodPod, roguePod)
+	dynClient := newFakeDynamic(rp)
+	ctrl := NewController(k8sClient, dynClient, config.SPOControllerConfig{Enabled: true}, nil)
+
+	_, err := ctrl.Step(ctx)
+	require.NoError(t, err)
+
+	aaList, err := dynClient.Resource(AppArmorProfileGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	var complainName string
+	for _, item := range aaList.Items {
+		if m, _, _ := unstructured.NestedString(item.Object, "spec", "mode"); m == "Complain" {
+			complainName = item.GetName()
+		}
+	}
+	require.NotEmpty(t, complainName)
+
+	nodeStatus := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "security-profiles-operator.x-k8s.io/v1",
+			"kind":       "SecurityProfileNodeStatus",
+			"metadata": map[string]any{
+				"name":      "node-1-" + complainName,
+				"namespace": "security-profiles-operator",
+				"labels":    map[string]any{"spo.x-k8s.io/profile-id": "AppArmorProfile-" + complainName},
+			},
+			"spec":   map[string]any{"nodeName": "node-1", "profileName": complainName},
+			"status": map[string]any{"status": "Installed"},
+		},
+	}
+	_, err = dynClient.Resource(NodeStatusGVR).Namespace("security-profiles-operator").Create(ctx, nodeStatus, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	att := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "sbob.k8sstormcenter.io/v1alpha1",
+			"kind":       "AppArmorAttachment",
+			"metadata":   map[string]any{"name": "web-web", "namespace": "demo", "generation": int64(1)},
+			"spec": map[string]any{
+				"workloadRef":         map[string]any{"kind": "Deployment", "name": "web"},
+				"container":           "web",
+				"mode":                "Complain",
+				"localhostProfile":    complainName,
+				"expectedImageDigest": digestGood,
+			},
+		},
+	}
+	_, err = dynClient.Resource(AppArmorAttachmentGVR).Namespace("demo").Create(ctx, att, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	k8sClient.ClearActions()
+	dynClient.ClearActions()
+
+	res, err := ctrl.Step(ctx)
+	require.NoError(t, err)
+	require.Len(t, res.Attachments, 1)
+	assert.Equal(t, "Applied", res.Attachments[0].Phase, "standalone ReplicaSet pod with web- prefix must not poison image digest check")
+	assert.Equal(t, digestGood, res.Attachments[0].VerifiedImageDigest)
+
+	rpListCalls := 0
+	for _, act := range dynClient.Actions() {
+		if act.GetVerb() == "list" && act.GetResource() == RuntimeProfileGVR {
+			rpListCalls++
+		}
+	}
+	assert.Equal(t, 1, rpListCalls, "RuntimeProfiles must be listed once per Step tick, not re-listed per attachment")
+}
