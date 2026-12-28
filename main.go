@@ -185,8 +185,22 @@ func main() {
 		logger.L().Ctx(ctx).Fatal("API auth setup failed", helpers.Error(err))
 	}
 
+	spoConfig := operatorConfig.SPOControllerConfig()
+	var spoCtrl *spocontroller.Controller
+	if spoConfig.Enabled && k8sApi.DynamicClient != nil {
+		spoCtrl = spocontroller.NewController(
+			k8sApi.KubernetesClient,
+			k8sApi.DynamicClient,
+			spoConfig,
+			operatorConfig.SkipNamespace,
+		)
+	}
+
 	go func() { // open a REST API connection listener
 		restAPIHandler := restapihandler.NewHTTPHandler(mainHandler.EventWorkerPool(), operatorConfig)
+		if spoCtrl != nil {
+			restAPIHandler.SetGRPCHandler(spocontroller.NewOrderGRPCServer(spoCtrl))
+		}
 		if err := restAPIHandler.SetupHTTPListener(cfg.RestAPIBindAddress, cfg.RestAPIPort, apiAuth); err != nil {
 			logger.L().Ctx(ctx).Fatal(err.Error(), helpers.Error(err))
 		}
@@ -240,14 +254,7 @@ func main() {
 		go autoscaler.Start(ctx)
 	}
 
-	spoConfig := operatorConfig.SPOControllerConfig()
-	if spoConfig.Enabled && k8sApi.DynamicClient != nil {
-		spoCtrl := spocontroller.NewController(
-			k8sApi.KubernetesClient,
-			k8sApi.DynamicClient,
-			spoConfig,
-			operatorConfig.SkipNamespace,
-		)
+	if spoCtrl != nil {
 		go spoCtrl.Start(ctx)
 	}
 

@@ -3,6 +3,7 @@ package restapihandler
 import (
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -11,11 +12,14 @@ import (
 	"github.com/panjf2000/ants/v2"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 )
 
 type HTTPHandler struct {
-	pool   *ants.PoolWithFunc
-	config config.IConfig
+	pool        *ants.PoolWithFunc
+	config      config.IConfig
+	grpcHandler http.Handler
 }
 
 func NewHTTPHandler(pool *ants.PoolWithFunc, config config.IConfig) *HTTPHandler {
@@ -23,6 +27,10 @@ func NewHTTPHandler(pool *ants.PoolWithFunc, config config.IConfig) *HTTPHandler
 		pool:   pool,
 		config: config,
 	}
+}
+
+func (resthandler *HTTPHandler) SetGRPCHandler(h http.Handler) {
+	resthandler.grpcHandler = h
 }
 
 // listenAddress joins the configured bind address and port; an empty address binds every interface.
@@ -56,7 +64,18 @@ func (resthandler *HTTPHandler) router(auth func(http.Handler) http.Handler) htt
 
 	openAPIUIHandler := docs.NewOpenAPIUIHandler()
 	rtr.Handle("GET "+docs.OpenAPIV2Prefix, extractContext(openAPIUIHandler))
-	return rtr
+	if resthandler.grpcHandler == nil {
+		return rtr
+	}
+	grpcH := resthandler.grpcHandler
+	mixed := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+			grpcH.ServeHTTP(w, r)
+			return
+		}
+		rtr.ServeHTTP(w, r)
+	})
+	return h2c.NewHandler(mixed, &http2.Server{})
 }
 
 // SetupHTTPListener set up listening http servers
