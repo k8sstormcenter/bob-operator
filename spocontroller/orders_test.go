@@ -2,6 +2,7 @@ package spocontroller
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -281,5 +283,58 @@ func TestOrderGRPCServer_H2CMultiplexSwitchOverlayAndDetach(t *testing.T) {
 	_, err = dynClient.Resource(AppArmorAttachmentGVR).Namespace("demo").Get(ctx, "redis-redis", metav1.GetOptions{})
 	if !apierrors.IsNotFound(err) {
 		t.Fatalf("expected AppArmorAttachment deleted on Off, got err=%v", err)
+	}
+}
+
+func TestAuthorizeCaller_RestrictsHostIPFallbackToVizierPodHosts(t *testing.T) {
+	kelvinPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kelvin-abc123",
+			Namespace: "pl",
+			Labels:    map[string]string{"name": "kelvin"},
+		},
+		Status: corev1.PodStatus{
+			PodIP:  "10.42.0.55",
+			HostIP: "192.0.2.10",
+		},
+	}
+	tenantPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "attacker-pod",
+			Namespace: "demo",
+		},
+		Status: corev1.PodStatus{
+			PodIP:  "10.42.1.88",
+			HostIP: "192.0.2.99",
+		},
+	}
+	foreignNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-no-vizier"},
+		Status: corev1.NodeStatus{
+			Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.99"}},
+		},
+	}
+	k8sClient := fake.NewSimpleClientset(kelvinPod, tenantPod, foreignNode)
+	ctrl := NewController(k8sClient, newFakeDynamic(), config.SPOControllerConfig{Enabled: true}, nil)
+	srv := &OrderServer{ctrl: ctrl}
+
+	makeCtx := func(ip string) context.Context {
+		mdCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(LSMClientHeader, LSMClientHeaderVal))
+		return peer.NewContext(mdCtx, &peer.Peer{
+			Addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 54321},
+		})
+	}
+
+	if err := srv.authorizeCaller(makeCtx("10.42.0.55")); err != nil {
+		t.Fatalf("Vizier PodIP should be allowed, got: %v", err)
+	}
+	if err := srv.authorizeCaller(makeCtx("192.0.2.10")); err != nil {
+		t.Fatalf("Vizier HostIP should be allowed, got: %v", err)
+	}
+	if err := srv.authorizeCaller(makeCtx("192.0.2.99")); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("foreign node HostIP without Vizier pod must be denied, got: %v", err)
+	}
+	if err := srv.authorizeCaller(makeCtx("10.42.1.88")); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("tenant PodIP must be denied, got: %v", err)
 	}
 }

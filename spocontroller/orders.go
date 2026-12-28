@@ -110,13 +110,12 @@ func (s *OrderServer) authorizeCaller(ctx context.Context) error {
 	if err != nil {
 		return status.Errorf(codes.Internal, "verifying caller pod identity: %v", err)
 	}
-	hasVizier := false
+	vizierHostIPs := map[string]bool{}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.DeletionTimestamp != nil || !isVizierQueryPod(pod) {
 			continue
 		}
-		hasVizier = true
 		if pod.Status.PodIP == remoteIP {
 			return nil
 		}
@@ -125,18 +124,17 @@ func (s *OrderServer) authorizeCaller(ctx context.Context) error {
 				return nil
 			}
 		}
-	}
-	if hasVizier {
-		nodes, nErr := s.ctrl.k8s.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-		if nErr == nil && nodes != nil {
-			for i := range nodes.Items {
-				for _, addr := range nodes.Items[i].Status.Addresses {
-					if (addr.Type == corev1.NodeInternalIP || addr.Type == corev1.NodeExternalIP) && addr.Address == remoteIP {
-						return nil
-					}
-				}
+		if hip := strings.TrimSpace(pod.Status.HostIP); hip != "" {
+			vizierHostIPs[hip] = true
+		}
+		for _, hip := range pod.Status.HostIPs {
+			if ipStr := strings.TrimSpace(hip.IP); ipStr != "" {
+				vizierHostIPs[ipStr] = true
 			}
 		}
+	}
+	if vizierHostIPs[remoteIP] {
+		return nil
 	}
 	return status.Errorf(codes.PermissionDenied, "caller IP %s is not an authorized Vizier pod", remoteIP)
 }
