@@ -541,7 +541,9 @@ func (c *Controller) discoverCandidateWorkloads(
 			for _, ref := range rs.OwnerReferences {
 				if strings.EqualFold(ref.Kind, "Deployment") {
 					ownerDep = ref.Name
-					break
+					if ref.Controller != nil && *ref.Controller {
+						break
+					}
 				}
 			}
 			rsOwners[rs.Namespace+"/"+rs.Name] = ownerDep
@@ -639,7 +641,10 @@ func podOwnedByWorkload(p *corev1.Pod, kind, name string, rsOwners map[string]st
 			if kind == "deployment" {
 				if rsOwners != nil {
 					if ownerDep, known := rsOwners[p.Namespace+"/"+ref.Name]; known {
-						return ownerDep == name
+						if ownerDep == name {
+							return true
+						}
+						continue
 					}
 				}
 				if idx := strings.LastIndexByte(ref.Name, '-'); idx > 0 && ref.Name[:idx] == name && len(ref.Name)-idx-1 >= 5 {
@@ -1059,7 +1064,7 @@ func (c *Controller) ensureAppArmorCR(ctx context.Context, m *Model, id ProfileI
 	if err != nil {
 		return err
 	}
-	return c.ensureSPOProfileCR(ctx, AppArmorProfileGVR, "AppArmorProfile", id.Target, name, desired)
+	return c.ensureSPOProfileCR(ctx, AppArmorProfileGVR, "AppArmorProfile", id.Target, name, desired, []string{"mode", "abstract"})
 }
 
 func (c *Controller) ensureSELinuxCR(ctx context.Context, m *Model, id ProfileIdentity, crName string, complain bool) error {
@@ -1067,7 +1072,7 @@ func (c *Controller) ensureSELinuxCR(ctx context.Context, m *Model, id ProfileId
 	if err != nil {
 		return err
 	}
-	return c.ensureSPOProfileCR(ctx, SELinuxProfileGVR, "SelinuxProfile", id.Target, crName, desired)
+	return c.ensureSPOProfileCR(ctx, SELinuxProfileGVR, "SelinuxProfile", id.Target, crName, desired, []string{"mode", "inherit", "allow"})
 }
 
 func (c *Controller) ensureSPOProfileCR(
@@ -1077,20 +1082,23 @@ func (c *Controller) ensureSPOProfileCR(
 	target WorkloadTarget,
 	crName string,
 	desired *unstructured.Unstructured,
+	managedSpecKeys []string,
 ) error {
 	existing, err := c.dyn.Resource(gvr).Get(ctx, crName, metav1.GetOptions{})
 	if err == nil {
 		if cErr := CheckProfileCollision(target, crName, existing.GetAnnotations()); cErr != nil {
 			return cErr
 		}
-		specDiff := !reflect.DeepEqual(existing.Object["spec"], desired.Object["spec"])
+		existingSpec, _ := existing.Object["spec"].(map[string]any)
+		desiredSpec, _ := desired.Object["spec"].(map[string]any)
+		mergedSpec, specDiff := mergeManagedSpecFields(existingSpec, desiredSpec, managedSpecKeys)
 		mergedAnn, annChanged := mergeDesiredStringMap(existing.GetAnnotations(), desired.GetAnnotations())
 		mergedLbl, lblChanged := mergeDesiredStringMap(existing.GetLabels(), desired.GetLabels())
 		if !specDiff && !annChanged && !lblChanged {
 			return nil
 		}
 		cp := existing.DeepCopy()
-		cp.Object["spec"] = desired.Object["spec"]
+		cp.Object["spec"] = mergedSpec
 		cp.SetAnnotations(mergedAnn)
 		cp.SetLabels(mergedLbl)
 		_, uErr := c.dyn.Resource(gvr).Update(ctx, cp, metav1.UpdateOptions{})
@@ -1107,6 +1115,33 @@ func (c *Controller) ensureSPOProfileCR(
 		return fmt.Errorf("creating %s %s: %w", kindLabel, crName, err)
 	}
 	return nil
+}
+
+func mergeManagedSpecFields(existing, desired map[string]any, managedKeys []string) (map[string]any, bool) {
+	if existing == nil {
+		return shallowCopyAnyMap(desired), true
+	}
+	changed := false
+	for _, k := range managedKeys {
+		dv, dHas := desired[k]
+		ev, eHas := existing[k]
+		if dHas != eHas || (dHas && !reflect.DeepEqual(ev, dv)) {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return existing, false
+	}
+	out := shallowCopyAnyMap(existing)
+	for _, k := range managedKeys {
+		if dv, dHas := desired[k]; dHas {
+			out[k] = dv
+		} else {
+			delete(out, k)
+		}
+	}
+	return out, true
 }
 
 func mergeDesiredStringMap(existing, desired map[string]string) (map[string]string, bool) {

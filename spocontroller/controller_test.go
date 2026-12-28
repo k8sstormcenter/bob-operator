@@ -883,12 +883,23 @@ func TestController_BackfillsDriftedAppArmorAnnotationsIdempotently(t *testing.T
 	require.Len(t, aaList.Items, 2)
 
 	stale := aaList.Items[0].DeepCopy()
+	_ = unstructured.SetNestedField(stale.Object, "Enabled", "spec", "state")
 	anns := stale.GetAnnotations()
 	delete(anns, annEnforceDifferencesSummary)
 	anns["spo.x-k8s.io/controller-note"] = "preserve-third-party"
 	stale.SetAnnotations(anns)
 	_, err = dynClient.Resource(AppArmorProfileGVR).Update(ctx, stale, metav1.UpdateOptions{})
 	require.NoError(t, err)
+
+	selList, err := dynClient.Resource(SELinuxProfileGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, selList.Items, 2)
+	for i := range selList.Items {
+		selCopy := selList.Items[i].DeepCopy()
+		_ = unstructured.SetNestedField(selCopy.Object, "Enabled", "spec", "state")
+		_, err = dynClient.Resource(SELinuxProfileGVR).Update(ctx, selCopy, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
 
 	dynClient.ClearActions()
 	_, err = ctrl.Step(ctx)
@@ -898,13 +909,15 @@ func TestController_BackfillsDriftedAppArmorAnnotationsIdempotently(t *testing.T
 	require.NoError(t, err)
 	assert.NotEmpty(t, refreshed.GetAnnotations()[annEnforceDifferencesSummary])
 	assert.Equal(t, "preserve-third-party", refreshed.GetAnnotations()["spo.x-k8s.io/controller-note"])
+	stateVal, _, _ := unstructured.NestedString(refreshed.Object, "spec", "state")
+	assert.Equal(t, "Enabled", stateVal, "must preserve SPO CRD OpenAPI defaulted spec.state field")
 
 	dynClient.ClearActions()
 	_, err = ctrl.Step(ctx)
 	require.NoError(t, err)
 	for _, act := range dynClient.Actions() {
 		if act.GetResource() == AppArmorProfileGVR || act.GetResource() == SELinuxProfileGVR {
-			assert.NotEqual(t, "update", act.GetVerb(), "steady-state tick must not churn SPO profile updates")
+			assert.NotEqual(t, "update", act.GetVerb(), "steady-state tick must not churn SPO profile updates when spec.state=Enabled is defaulted")
 		}
 	}
 }
@@ -946,11 +959,18 @@ func TestController_VerifiesReplicaSetOwnerReferenceAndReusesTickLists(t *testin
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "web-6b7f8c9d4-aaaaa",
 			Namespace: "demo",
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "apps/v1",
-				Kind:       "ReplicaSet",
-				Name:       "web-6b7f8c9d4",
-			}},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       "web-standalone",
+				},
+				{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       "web-6b7f8c9d4",
+				},
+			},
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:1.28"}}},
 		Status: corev1.PodStatus{
