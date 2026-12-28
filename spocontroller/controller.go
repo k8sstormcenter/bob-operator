@@ -1417,9 +1417,11 @@ func (c *Controller) applyValidatedAttachment(
 	}
 
 	if spec.Mode == "Off" {
-		hasAttached := targetCtr.SecurityContext != nil &&
+		hasPodLSM := tpl.Spec.SecurityContext != nil &&
+			(tpl.Spec.SecurityContext.AppArmorProfile != nil || tpl.Spec.SecurityContext.SELinuxOptions != nil)
+		hasCtrLSM := targetCtr.SecurityContext != nil &&
 			(targetCtr.SecurityContext.AppArmorProfile != nil || targetCtr.SecurityContext.SELinuxOptions != nil)
-		if !hasAttached {
+		if !hasPodLSM && !hasCtrLSM {
 			return AttachmentOutcome{
 				Namespace:   ns,
 				Name:        attName,
@@ -1716,6 +1718,10 @@ func patchContainerSELinux(ctx context.Context, patchFn workloadPatcher, ctrName
 func detachContainerLSM(ctx context.Context, patchFn workloadPatcher, ctrName string) error {
 	tplMap := map[string]any{
 		"spec": map[string]any{
+			"securityContext": map[string]any{
+				"appArmorProfile": nil,
+				"seLinuxOptions":  nil,
+			},
 			"containers": []map[string]any{{
 				"name": ctrName,
 				"securityContext": map[string]any{

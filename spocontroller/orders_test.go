@@ -153,7 +153,7 @@ func TestOrderGRPCServer_H2CMultiplexSwitchOverlayAndDetach(t *testing.T) {
 		}
 	}
 
-	grpcSrv := NewOrderGRPCServer(ctrl)
+	grpcSrv := newOrderGRPCServer(ctrl, true)
 	restMux := http.NewServeMux()
 	restMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -286,7 +286,8 @@ func TestOrderGRPCServer_H2CMultiplexSwitchOverlayAndDetach(t *testing.T) {
 	}
 }
 
-func TestAuthorizeCaller_RestrictsHostIPFallbackToVizierPodHosts(t *testing.T) {
+func TestAuthorizeCaller_AllowsCachedVizierCNIPodIPAndDeniesHostNetworkOrNodeIPs(t *testing.T) {
+	now := time.Date(2026, 12, 28, 14, 30, 0, 0, time.UTC)
 	kelvinPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "kelvin-abc123",
@@ -294,7 +295,21 @@ func TestAuthorizeCaller_RestrictsHostIPFallbackToVizierPodHosts(t *testing.T) {
 			Labels:    map[string]string{"name": "kelvin"},
 		},
 		Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
 			PodIP:  "10.42.0.55",
+			HostIP: "192.0.2.10",
+		},
+	}
+	hostNetPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kelvin-hostnet",
+			Namespace: "pl",
+			Labels:    map[string]string{"name": "kelvin"},
+		},
+		Spec: corev1.PodSpec{HostNetwork: true},
+		Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
+			PodIP:  "192.0.2.10",
 			HostIP: "192.0.2.10",
 		},
 	}
@@ -304,19 +319,18 @@ func TestAuthorizeCaller_RestrictsHostIPFallbackToVizierPodHosts(t *testing.T) {
 			Namespace: "demo",
 		},
 		Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
 			PodIP:  "10.42.1.88",
 			HostIP: "192.0.2.99",
 		},
 	}
-	foreignNode := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "worker-no-vizier"},
-		Status: corev1.NodeStatus{
-			Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.99"}},
-		},
-	}
-	k8sClient := fake.NewSimpleClientset(kelvinPod, tenantPod, foreignNode)
+	k8sClient := fake.NewSimpleClientset(kelvinPod, hostNetPod, tenantPod)
 	ctrl := NewController(k8sClient, newFakeDynamic(), config.SPOControllerConfig{Enabled: true}, nil)
-	srv := &OrderServer{ctrl: ctrl}
+	srv := &OrderServer{
+		ctrl:          ctrl,
+		allowLoopback: false,
+		nowFn:         func() time.Time { return now },
+	}
 
 	makeCtx := func(ip string) context.Context {
 		mdCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(LSMClientHeader, LSMClientHeaderVal))
@@ -325,16 +339,23 @@ func TestAuthorizeCaller_RestrictsHostIPFallbackToVizierPodHosts(t *testing.T) {
 		})
 	}
 
+	if err := srv.authorizeCaller(makeCtx("127.0.0.1")); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("loopback must be denied when allowLoopback=false, got: %v", err)
+	}
 	if err := srv.authorizeCaller(makeCtx("10.42.0.55")); err != nil {
-		t.Fatalf("Vizier PodIP should be allowed, got: %v", err)
+		t.Fatalf("Vizier CNI PodIP should be allowed, got: %v", err)
 	}
-	if err := srv.authorizeCaller(makeCtx("192.0.2.10")); err != nil {
-		t.Fatalf("Vizier HostIP should be allowed, got: %v", err)
-	}
-	if err := srv.authorizeCaller(makeCtx("192.0.2.99")); status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("foreign node HostIP without Vizier pod must be denied, got: %v", err)
+	if err := srv.authorizeCaller(makeCtx("192.0.2.10")); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("Node/HostIP must be denied (no hostNetwork/node fallback), got: %v", err)
 	}
 	if err := srv.authorizeCaller(makeCtx("10.42.1.88")); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("tenant PodIP must be denied, got: %v", err)
+	}
+	actionsBefore := len(k8sClient.Actions())
+	if err := srv.authorizeCaller(makeCtx("10.42.1.89")); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("unauthenticated probe must be denied from cache without apiserver list, got: %v", err)
+	}
+	if got := len(k8sClient.Actions()); got != actionsBefore {
+		t.Fatalf("rate-limited cache miss performed %d extra K8s API actions, want 0", got-actionsBefore)
 	}
 }

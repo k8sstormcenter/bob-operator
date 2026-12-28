@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/k8sstormcenter/sbob-go/conventions"
 	"github.com/kubescape/go-logger"
@@ -24,10 +26,12 @@ import (
 )
 
 const (
-	LSMOrderMetricName  = "sbob.lsm.order"
-	LSMClientHeader     = "x-sbob-lsm-client"
-	LSMClientHeaderVal  = "pixie-carnot-otel"
-	AnnotationRequested = "sbob.k8sstormcenter.io/requested-by"
+	LSMOrderMetricName      = "sbob.lsm.order"
+	LSMClientHeader         = "x-sbob-lsm-client"
+	LSMClientHeaderVal      = "pixie-carnot-otel"
+	AnnotationRequested     = "sbob.k8sstormcenter.io/requested-by"
+	callerCacheTTL          = 30 * time.Second
+	callerCacheMinRefreshIv = 5 * time.Second
 )
 
 type LSMOrder struct {
@@ -46,13 +50,35 @@ type LSMOrder struct {
 
 type OrderServer struct {
 	colmetricspb.UnimplementedMetricsServiceServer
-	ctrl *Controller
+	ctrl          *Controller
+	allowLoopback bool
+	nowFn         func() time.Time
+
+	cacheMu      sync.Mutex
+	cachedPodIPs map[string]bool
+	cacheExpires time.Time
+	lastRefresh  time.Time
 }
 
 func NewOrderGRPCServer(ctrl *Controller) *grpc.Server {
+	return newOrderGRPCServer(ctrl, false)
+}
+
+func newOrderGRPCServer(ctrl *Controller, allowLoopback bool) *grpc.Server {
 	srv := grpc.NewServer(grpc.MaxRecvMsgSize(4 << 20))
-	colmetricspb.RegisterMetricsServiceServer(srv, &OrderServer{ctrl: ctrl})
+	colmetricspb.RegisterMetricsServiceServer(srv, &OrderServer{
+		ctrl:          ctrl,
+		allowLoopback: allowLoopback,
+		nowFn:         time.Now,
+	})
 	return srv
+}
+
+func (s *OrderServer) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
 }
 
 func (s *OrderServer) Export(ctx context.Context, req *colmetricspb.ExportMetricsServiceRequest) (*colmetricspb.ExportMetricsServiceResponse, error) {
@@ -99,44 +125,77 @@ func (s *OrderServer) authorizeCaller(ctx context.Context) error {
 	if remoteIP == "" {
 		return status.Error(codes.PermissionDenied, "invalid peer address")
 	}
-	if ip := net.ParseIP(remoteIP); ip != nil && ip.IsLoopback() {
-		return nil
+	if s.allowLoopback {
+		if ip := net.ParseIP(remoteIP); ip != nil && ip.IsLoopback() {
+			return nil
+		}
 	}
 
 	if s.ctrl.k8s == nil {
 		return status.Error(codes.Unavailable, "kubernetes client unavailable")
 	}
-	pods, err := s.ctrl.k8s.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+
+	allowed, err := s.isAuthorizedVizierPodIP(ctx, remoteIP)
 	if err != nil {
-		return status.Errorf(codes.Internal, "verifying caller pod identity: %v", err)
+		return err
 	}
-	vizierHostIPs := map[string]bool{}
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if pod.DeletionTimestamp != nil || !isVizierQueryPod(pod) {
-			continue
+	if !allowed {
+		return status.Errorf(codes.PermissionDenied, "caller IP %s is not an authorized Vizier CNI pod", remoteIP)
+	}
+	return nil
+}
+
+func (s *OrderServer) isAuthorizedVizierPodIP(ctx context.Context, remoteIP string) (bool, error) {
+	now := s.now()
+	s.cacheMu.Lock()
+	if s.cachedPodIPs != nil && now.Before(s.cacheExpires) {
+		if s.cachedPodIPs[remoteIP] {
+			s.cacheMu.Unlock()
+			return true, nil
 		}
-		if pod.Status.PodIP == remoteIP {
-			return nil
+		if now.Sub(s.lastRefresh) < callerCacheMinRefreshIv {
+			s.cacheMu.Unlock()
+			return false, nil
 		}
-		for _, pip := range pod.Status.PodIPs {
-			if pip.IP == remoteIP {
-				return nil
+	}
+	s.cacheMu.Unlock()
+
+	fresh := map[string]bool{}
+	for _, ns := range []string{"pl", "px-operator"} {
+		pods, err := s.ctrl.k8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return false, status.Errorf(codes.Internal, "verifying caller pod identity in %s: %v", ns, err)
+		}
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if pod.DeletionTimestamp != nil || pod.Spec.HostNetwork || !isVizierCNIQueryPod(pod) {
+				continue
+			}
+			if pod.Status.Phase != "" && pod.Status.Phase != corev1.PodRunning {
+				continue
+			}
+			if pod.Status.PodIP != "" {
+				fresh[pod.Status.PodIP] = true
+			}
+			for _, pip := range pod.Status.PodIPs {
+				if pip.IP != "" {
+					fresh[pip.IP] = true
+				}
 			}
 		}
-		if hip := strings.TrimSpace(pod.Status.HostIP); hip != "" {
-			vizierHostIPs[hip] = true
-		}
-		for _, hip := range pod.Status.HostIPs {
-			if ipStr := strings.TrimSpace(hip.IP); ipStr != "" {
-				vizierHostIPs[ipStr] = true
-			}
-		}
 	}
-	if vizierHostIPs[remoteIP] {
-		return nil
-	}
-	return status.Errorf(codes.PermissionDenied, "caller IP %s is not an authorized Vizier pod", remoteIP)
+
+	refreshedAt := s.now()
+	s.cacheMu.Lock()
+	s.cachedPodIPs = fresh
+	s.lastRefresh = refreshedAt
+	s.cacheExpires = refreshedAt.Add(callerCacheTTL)
+	s.cacheMu.Unlock()
+
+	return fresh[remoteIP], nil
 }
 
 func extractIPString(addr string) string {
@@ -146,21 +205,21 @@ func extractIPString(addr string) string {
 	return strings.Trim(addr, "[]")
 }
 
-func isVizierQueryPod(pod *corev1.Pod) bool {
+func isVizierCNIQueryPod(pod *corev1.Pod) bool {
 	switch pod.Namespace {
-	case "pl", "px-operator", "kube-system":
+	case "pl", "px-operator":
 	default:
 		return false
 	}
 	name := strings.ToLower(pod.Name)
-	for _, prefix := range []string{"kelvin", "vizier-pem", "vizier-query-broker", "pem-direct", "standalone-pem"} {
+	for _, prefix := range []string{"kelvin", "vizier-query-broker"} {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}
 	}
 	for _, lbl := range []string{pod.Labels["name"], pod.Labels["app"], pod.Labels["component"]} {
 		lv := strings.ToLower(strings.TrimSpace(lbl))
-		if lv == "kelvin" || lv == "vizier-pem" || lv == "vizier-query-broker" || lv == "pem-direct" || lv == "standalone-pem" {
+		if lv == "kelvin" || lv == "vizier-query-broker" {
 			return true
 		}
 	}
@@ -223,6 +282,45 @@ func kvMap(kvs []*commonpb.KeyValue) map[string]string {
 	return m
 }
 
+func (c *Controller) verifyLiveWorkloadDigest(ctx context.Context, ns, canonKind, wlName, ctr string, tpl corev1.PodTemplateSpec, rawExpected string) error {
+	if strings.TrimSpace(rawExpected) == "" {
+		return nil
+	}
+	canonDigest := CanonicalImageDigest(rawExpected)
+	if canonDigest == "" {
+		return status.Errorf(codes.InvalidArgument, "invalid expected_image_digest %q", rawExpected)
+	}
+	pods, pErr := c.k8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if pErr != nil {
+		return status.Errorf(codes.Internal, "listing pods in %s: %v", ns, pErr)
+	}
+	rsOwners := map[string]string{}
+	if rss, rsErr := c.k8s.AppsV1().ReplicaSets(ns).List(ctx, metav1.ListOptions{}); rsErr == nil && rss != nil {
+		for i := range rss.Items {
+			rs := &rss.Items[i]
+			for _, ref := range rs.OwnerReferences {
+				if strings.EqualFold(ref.Kind, "Deployment") {
+					rsOwners[rs.Namespace+"/"+rs.Name] = ref.Name
+					if ref.Controller != nil && *ref.Controller {
+						break
+					}
+				}
+			}
+		}
+	}
+	liveDigest, conflict := resolveContainerImageDigest(tpl, ctr, pods.Items, canonKind, wlName, rsOwners)
+	if conflict != "" {
+		return status.Errorf(codes.FailedPrecondition, "%s", conflict)
+	}
+	if liveDigest == "" {
+		return status.Errorf(codes.FailedPrecondition, "cannot verify expectedImageDigest %q: no running pod imageID or digest-pinned template image found for container %s", canonDigest, ctr)
+	}
+	if liveDigest != canonDigest {
+		return status.Errorf(codes.FailedPrecondition, "expectedImageDigest %q does not match live container image digest %q", canonDigest, liveDigest)
+	}
+	return nil
+}
+
 func (c *Controller) ExecuteOrder(ctx context.Context, ord LSMOrder) error {
 	if c == nil || c.k8s == nil || c.dyn == nil {
 		return status.Error(codes.Unavailable, "SPO LSM controller is not initialized")
@@ -282,20 +380,25 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 		if gErr != nil {
 			return status.Errorf(codes.NotFound, "%v", gErr)
 		}
+		if dErr := c.verifyLiveWorkloadDigest(ctx, ns, canonKind, wlName, ctr, tpl, ord.ExpectedImageDigest); dErr != nil {
+			return dErr
+		}
 		foundCtr := false
-		hasAttached := false
+		hasCtrLSM := false
 		for i := range tpl.Spec.Containers {
 			if tpl.Spec.Containers[i].Name == ctr {
 				foundCtr = true
 				sc := tpl.Spec.Containers[i].SecurityContext
-				hasAttached = sc != nil && (sc.AppArmorProfile != nil || sc.SELinuxOptions != nil)
+				hasCtrLSM = sc != nil && (sc.AppArmorProfile != nil || sc.SELinuxOptions != nil)
 				break
 			}
 		}
 		if !foundCtr {
 			return status.Errorf(codes.NotFound, "container %s not found in %s/%s/%s", ctr, ns, canonKind, wlName)
 		}
-		if hasAttached {
+		hasPodLSM := tpl.Spec.SecurityContext != nil &&
+			(tpl.Spec.SecurityContext.AppArmorProfile != nil || tpl.Spec.SecurityContext.SELinuxOptions != nil)
+		if hasCtrLSM || hasPodLSM {
 			if pErr := detachContainerLSM(ctx, patchFn, ctr); pErr != nil {
 				return status.Errorf(codes.Internal, "detaching LSM from %s/%s/%s: %v", ns, canonKind, wlName, pErr)
 			}
@@ -365,6 +468,16 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 		return status.Errorf(codes.Internal, "getting AppArmorAttachment %s/%s: %v", ns, attName, gErr)
 	} else {
 		cp := existing.DeepCopy()
+		if _, hasSum := specMap["expectedSpecChecksum"]; !hasSum {
+			if prevSum, _, _ := unstructured.NestedString(existing.Object, "spec", "expectedSpecChecksum"); prevSum != "" {
+				specMap["expectedSpecChecksum"] = prevSum
+			}
+		}
+		if _, hasImg := specMap["expectedImageDigest"]; !hasImg {
+			if prevImg, _, _ := unstructured.NestedString(existing.Object, "spec", "expectedImageDigest"); prevImg != "" {
+				specMap["expectedImageDigest"] = prevImg
+			}
+		}
 		ann := cp.GetAnnotations()
 		if ann == nil {
 			ann = map[string]string{}
@@ -402,6 +515,19 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 	ctr := strings.TrimSpace(ord.Container)
 	if wlName == "" || ctr == "" {
 		return status.Error(codes.InvalidArgument, "workload_name and container are required")
+	}
+	if strings.TrimSpace(ord.ExpectedImageDigest) != "" && strings.TrimSpace(ord.WorkloadKind) != "" {
+		canonKind, kErr := canonicalWorkloadKind(ord.WorkloadKind)
+		if kErr != nil {
+			return status.Error(codes.InvalidArgument, kErr.Error())
+		}
+		tpl, _, gErr := c.getWorkloadAccessor(ctx, ns, canonKind, wlName)
+		if gErr != nil {
+			return status.Errorf(codes.NotFound, "%v", gErr)
+		}
+		if dErr := c.verifyLiveWorkloadDigest(ctx, ns, canonKind, wlName, ctr, tpl, ord.ExpectedImageDigest); dErr != nil {
+			return dErr
+		}
 	}
 	overlayName := wlName + "-" + ctr + "-lsm-overlay"
 	rpClient := c.dyn.Resource(RuntimeProfileGVR).Namespace(ns)
