@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/k8sstormcenter/sbob-go/conventions"
+	sbob "github.com/k8sstormcenter/sbob-go/profile"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -490,13 +491,37 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 		}
 	}
 
-	res, sErr := c.Step(ctx)
-	if sErr != nil {
-		return status.Errorf(codes.Internal, "reconciling attachment %s/%s: %v", ns, attName, sErr)
-	}
-	for _, out := range res.Attachments {
-		if out.Namespace == ns && out.Name == attName {
-			if out.Phase == "Blocked" || out.Phase == "Error" {
+	for attempt := 0; attempt < 6; attempt++ {
+		res, sErr := c.Step(ctx)
+		if sErr != nil {
+			return status.Errorf(codes.Internal, "reconciling attachment %s/%s: %v", ns, attName, sErr)
+		}
+		matched := false
+		for _, out := range res.Attachments {
+			if out.Namespace != ns || out.Name != attName {
+				continue
+			}
+			matched = true
+			if out.Phase == "Error" {
+				return status.Errorf(codes.FailedPrecondition, "%s", out.Message)
+			}
+			if out.Phase == "Blocked" {
+				if strings.Contains(out.Message, "is not yet installed on eligible nodes") || strings.Contains(out.Message, "not found") {
+					if attempt < 5 {
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-time.After(500 * time.Millisecond):
+						}
+						break
+					}
+					// Keep AppArmorAttachment queued so the reconcile loop applies it as soon as spod finishes installing.
+					logger.L().Info("queued LSM mode switch waiting for spod profile installation",
+						helpers.String("namespace", ns),
+						helpers.String("attachment", attName),
+						helpers.String("mode", mode))
+					return nil
+				}
 				return status.Errorf(codes.FailedPrecondition, "%s", out.Message)
 			}
 			logger.L().Info("executed LSM mode switch order",
@@ -505,6 +530,9 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 				helpers.String("mode", mode),
 				helpers.String("profile", out.AppliedProfile))
 			return nil
+		}
+		if !matched {
+			break
 		}
 	}
 	return nil
@@ -540,6 +568,7 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 		if _, sErr := c.Step(ctx); sErr != nil {
 			return status.Errorf(codes.Internal, "reconciling after overlay delete %s/%s: %v", ns, overlayName, sErr)
 		}
+		_ = c.rollForwardExistingAttachment(ctx, ns, wlName, ctr, "pixie-ui")
 		return nil
 	}
 
@@ -618,8 +647,136 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 	if len(res.StageErrors) > 0 {
 		return status.Errorf(codes.Internal, "staging profiles with overlay %s/%s: %s", ns, overlayName, strings.Join(res.StageErrors, "; "))
 	}
+	if rErr := c.rollForwardExistingAttachment(ctx, ns, wlName, ctr, actor); rErr != nil {
+		logger.L().Ctx(ctx).Warning("rolling forward existing attachment after overlay apply",
+			helpers.String("namespace", ns),
+			helpers.String("workload", wlName),
+			helpers.Error(rErr))
+	}
 	logger.L().Info("executed LSM overlay apply order",
 		helpers.String("namespace", ns),
 		helpers.String("overlay", overlayName))
+	return nil
+}
+
+func (c *Controller) rollForwardExistingAttachment(ctx context.Context, ns, wlName, ctr, actor string) error {
+	attName := wlName + "-" + ctr
+	attClient := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns)
+	attObj, err := attClient.Get(ctx, attName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	spec, err := parseAttachmentSpec(attObj)
+	if err != nil || spec.Mode == "" || spec.Mode == "Off" {
+		return nil
+	}
+	tpl, _, err := c.getWorkloadAccessor(ctx, ns, spec.WorkloadKind, wlName)
+	if err != nil {
+		return err
+	}
+	podsList, _ := c.k8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	var pods []corev1.Pod
+	if podsList != nil {
+		pods = podsList.Items
+	}
+	rsOwners := map[string]string{}
+	if rsList, rErr := c.k8s.AppsV1().ReplicaSets(ns).List(ctx, metav1.ListOptions{}); rErr == nil && rsList != nil {
+		for i := range rsList.Items {
+			rs := &rsList.Items[i]
+			for _, ref := range rs.OwnerReferences {
+				if strings.EqualFold(ref.Kind, "Deployment") {
+					rsOwners[ns+"/"+rs.Name] = ref.Name
+				}
+			}
+		}
+	}
+	rpList, err := c.dyn.Resource(RuntimeProfileGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+	if err != nil || rpList == nil {
+		return err
+	}
+	var profiles []*sbob.RuntimeProfile
+	for i := range rpList.Items {
+		if rp, pErr := parseRuntimeProfileUnstructured(&rpList.Items[i]); pErr == nil && rp != nil {
+			profiles = append(profiles, rp)
+		}
+	}
+	wl := boundWorkload{ns: ns, kind: spec.WorkloadKind, name: wlName, template: tpl}
+	bindVal, err := resolveBinding(wl, pods, profiles, rsOwners)
+	if err != nil || bindVal == "" {
+		return err
+	}
+	rpCache := map[string]*sbob.RuntimeProfile{}
+	rp, subOv, sourceName, err := c.resolveContainerProfile(ctx, wl, ctr, bindVal, profiles, rpCache)
+	if err != nil {
+		return err
+	}
+	m := FromProfile(rp, subOv)
+	specHex, err := ComputeSpecSHA256(m)
+	if err != nil {
+		return err
+	}
+	id, err := BuildProfileIdentity(WorkloadTarget{
+		Namespace: ns,
+		Kind:      spec.WorkloadKind,
+		Workload:  wlName,
+		Container: ctr,
+	}, specHex, ns+"/"+sourceName, c.cfg.SPOVersion)
+	if err != nil {
+		return err
+	}
+
+	isSel := strings.HasSuffix(spec.LocalhostProfile, ".process")
+	newProf := id.ComplainName
+	if isSel {
+		newProf = id.SELinuxComplainType
+		if spec.Mode == "Enforce" {
+			newProf = id.SELinuxEnforceType
+		}
+	} else if spec.Mode == "Enforce" {
+		newProf = id.EnforceName
+	}
+
+	if spec.LocalhostProfile == newProf && (spec.ExpectedSpecChecksum == "" || spec.ExpectedSpecChecksum == id.SpecSHA256) {
+		return nil
+	}
+
+	cp := attObj.DeepCopy()
+	specMap, _ := cp.Object["spec"].(map[string]any)
+	if specMap == nil {
+		specMap = map[string]any{}
+	}
+	specMap["localhostProfile"] = newProf
+	specMap["expectedSpecChecksum"] = id.SpecSHA256
+	cp.Object["spec"] = specMap
+	ann := cp.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	ann[AnnotationRequested] = actor
+	cp.SetAnnotations(ann)
+	if _, uErr := attClient.Update(ctx, cp, metav1.UpdateOptions{}); uErr != nil {
+		return uErr
+	}
+
+	// Best-effort quick step if spod already marked the new profile Installed; otherwise background tick applies it.
+	for attempt := 0; attempt < 4; attempt++ {
+		res, sErr := c.Step(ctx)
+		if sErr != nil {
+			return nil
+		}
+		for _, out := range res.Attachments {
+			if out.Namespace == ns && out.Name == attName && out.Phase == "Applied" {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(400 * time.Millisecond):
+		}
+	}
 	return nil
 }

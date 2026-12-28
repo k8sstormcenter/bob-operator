@@ -517,7 +517,7 @@ func BuildAppArmorUnstructured(m *Model, id ProfileIdentity, name string, compla
 	enforceDiffs := computeEnforceDifferences(m, buckets, false)
 	anns[annEnforceOverlapWarnings] = buildOverlapLinesJSON(m, buckets, warnings)
 	anns[annNotExpressedCount] = strconv.Itoa(len(m.Listen) + len(m.Connect))
-	anns[annSubtractUnexpressedCount] = strconv.Itoa(len(m.DenyExecs) + len(m.DenyFiles) + unexpressedAppArmorPortSubtracts(m))
+	anns[annSubtractUnexpressedCount] = strconv.Itoa(len(warnings))
 	anns[annSubtractOverlappingAllowCnt] = strconv.Itoa(len(warnings))
 	anns[annEnforceDifferencesSummary] = marshalStringSliceJSON(enforceDiffs)
 
@@ -669,6 +669,19 @@ func defaultSELinuxPortType(n int32) string {
 	}
 }
 
+func renderAppArmorDisplayGlob(sbobPath string) string {
+	gs, err := SPOGlob(sbobPath)
+	if err != nil || len(gs) == 0 {
+		return sbobPath
+	}
+	for _, g := range gs {
+		if strings.Contains(g, "/**/") || strings.HasSuffix(g, "/**") {
+			return g
+		}
+	}
+	return gs[len(gs)-1]
+}
+
 func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 	var lines []lsmProfileLine
 	for i, p := range b.execs {
@@ -686,16 +699,17 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 		})
 	}
 	for i, p := range m.DenyExecs {
+		aaGlob := renderAppArmorDisplayGlob(p)
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("sub-exec-%d", i),
 			Dimension:       "exec",
 			InSBOB:          false,
 			SBOBSyntax:      "exec: " + p,
-			AppArmorSyntax:  p + " ix,",
+			AppArmorSyntax:  aaGlob + " ix,",
 			SELinuxSyntax:   "—",
 			AppArmorConvert: true,
 			SELinuxConvert:  false,
-			AppArmorMapNote: "≠ Subtracted",
+			AppArmorMapNote: "≠ Subtracted (default-deny)",
 			SELinuxMapNote:  "AppArmor-only (exec)",
 		})
 	}
@@ -756,16 +770,17 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 		})
 	}
 	for i, p := range m.DenyFiles {
+		aaGlob := renderAppArmorDisplayGlob(p)
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("sub-file-%d", i),
 			Dimension:       "file",
 			InSBOB:          false,
 			SBOBSyntax:      "file: " + p + " [r]",
-			AppArmorSyntax:  p + " r,",
+			AppArmorSyntax:  aaGlob + " r,",
 			SELinuxSyntax:   "—",
 			AppArmorConvert: true,
 			SELinuxConvert:  false,
-			AppArmorMapNote: "≠ Subtracted",
+			AppArmorMapNote: "≠ Subtracted (default-deny)",
 			SELinuxMapNote:  "AppArmor-only (path)",
 		})
 	}

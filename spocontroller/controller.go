@@ -215,7 +215,8 @@ func (c *Controller) Step(ctx context.Context) (TickResult, error) {
 
 	rpCache := map[string]*sbob.RuntimeProfile{}
 	keepProfiles := map[string]bool{}
-	staged, stageErrs, podsByNS, profilesByNS, rsOwners, err := c.stageBoundWorkloads(ctx, hasAA, hasSel, nodeStatuses, isExcluded, keepProfiles, rpCache)
+	readyNodes := c.listReadyNodeLSMs(ctx, nodeStatuses)
+	staged, stageErrs, podsByNS, profilesByNS, rsOwners, err := c.stageBoundWorkloads(ctx, hasAA, hasSel, readyNodes, isExcluded, keepProfiles, rpCache)
 	if err != nil {
 		return TickResult{SPOAvailable: true}, err
 	}
@@ -236,7 +237,7 @@ func (c *Controller) Step(ctx context.Context) (TickResult, error) {
 			if sp, _, _ := unstructured.NestedString(item.Object, "spec", "localhostProfile"); sp != "" {
 				keepProfiles[sp] = true
 			}
-			res, recErr := c.reconcileAttachment(ctx, item, hasAA, hasSel, nodeStatuses, isExcluded, podsByNS, profilesByNS, rsOwners, rpCache)
+			res, recErr := c.reconcileAttachment(ctx, item, hasAA, hasSel, nodeStatuses, readyNodes, isExcluded, podsByNS, profilesByNS, rsOwners, rpCache)
 			if recErr != nil {
 				out.ReconcileErrors = append(out.ReconcileErrors, fmt.Sprintf("%s/%s: %v", item.GetNamespace(), item.GetName(), recErr))
 				out.Attachments = append(out.Attachments, AttachmentOutcome{
@@ -282,7 +283,7 @@ type boundWorkload struct {
 func (c *Controller) stageBoundWorkloads(
 	ctx context.Context,
 	hasAA, hasSel bool,
-	nodeStatuses []unstructured.Unstructured,
+	readyNodes map[string]nodeLSMInfo,
 	isExcluded func(string) bool,
 	keepProfiles map[string]bool,
 	rpCache map[string]*sbob.RuntimeProfile,
@@ -291,7 +292,6 @@ func (c *Controller) stageBoundWorkloads(
 	if err != nil {
 		return 0, nil, nil, nil, nil, err
 	}
-	readyNodes := c.listReadyNodeLSMs(ctx, nodeStatuses)
 	staged := 0
 	var stageErrs []string
 	for _, wl := range workloads {
@@ -1177,6 +1177,7 @@ func (c *Controller) reconcileAttachment(
 	obj *unstructured.Unstructured,
 	hasAA, hasSel bool,
 	nodeStatuses []unstructured.Unstructured,
+	readyNodes map[string]nodeLSMInfo,
 	isExcluded func(string) bool,
 	podsByNS map[string][]corev1.Pod,
 	profilesByNS map[string][]*sbob.RuntimeProfile,
@@ -1194,7 +1195,7 @@ func (c *Controller) reconcileAttachment(
 		out := blockedOutcome(ns, name, vErr.Error())
 		return out, c.writeAttachmentStatus(ctx, obj, out)
 	}
-	out, err := c.applyValidatedAttachment(ctx, obj, ns, name, spec, hasAA, hasSel, nodeStatuses, podsByNS[ns], profilesByNS[ns], rsOwners, rpCache)
+	out, err := c.applyValidatedAttachment(ctx, obj, ns, name, spec, hasAA, hasSel, nodeStatuses, readyNodes, podsByNS[ns], profilesByNS[ns], rsOwners, rpCache)
 	if err != nil {
 		return out, err
 	}
@@ -1396,6 +1397,7 @@ func (c *Controller) applyValidatedAttachment(
 	spec AttachmentSpec,
 	hasAA, hasSel bool,
 	nodeStatuses []unstructured.Unstructured,
+	readyNodes map[string]nodeLSMInfo,
 	pods []corev1.Pod,
 	profiles []*sbob.RuntimeProfile,
 	rsOwners map[string]string,
@@ -1501,7 +1503,7 @@ func (c *Controller) applyValidatedAttachment(
 		if spec.LocalhostProfile != wantType {
 			return blockedWithCurrent(*targetCtr, obj, ns, attName, fmt.Sprintf("SELinux profile %q does not match staged %s profile %q", spec.LocalhostProfile, spec.Mode, wantType)), nil
 		}
-		if msg := c.verifySPOObjectInstalled(ctx, SELinuxProfileGVR, id, crName, "SelinuxProfile-"+crName, nodeStatuses); msg != "" {
+		if msg := c.verifySPOObjectInstalled(ctx, SELinuxProfileGVR, id, crName, "SelinuxProfile-"+crName, nodeStatuses, readyNodes); msg != "" {
 			return blockedWithCurrent(*targetCtr, obj, ns, attName, msg), nil
 		}
 		if containerHasSELinuxType(*targetCtr, spec.LocalhostProfile) && tpl.Labels[BindingLabel] == bindVal {
@@ -1537,7 +1539,7 @@ func (c *Controller) applyValidatedAttachment(
 	if spec.LocalhostProfile != wantProf {
 		return blockedWithCurrent(*targetCtr, obj, ns, attName, fmt.Sprintf("localhostProfile %q does not match staged %s profile %q for current bound SBoB", spec.LocalhostProfile, spec.Mode, wantProf)), nil
 	}
-	if msg := c.verifySPOObjectInstalled(ctx, AppArmorProfileGVR, id, spec.LocalhostProfile, "AppArmorProfile-"+spec.LocalhostProfile, nodeStatuses); msg != "" {
+	if msg := c.verifySPOObjectInstalled(ctx, AppArmorProfileGVR, id, spec.LocalhostProfile, "AppArmorProfile-"+spec.LocalhostProfile, nodeStatuses, readyNodes); msg != "" {
 		return blockedWithCurrent(*targetCtr, obj, ns, attName, msg), nil
 	}
 	if containerHasAppArmorProfile(*targetCtr, spec.LocalhostProfile) && tpl.Labels[BindingLabel] == bindVal {
@@ -1569,6 +1571,7 @@ func (c *Controller) verifySPOObjectInstalled(
 	id ProfileIdentity,
 	crName, profileIDLabel string,
 	nodeStatuses []unstructured.Unstructured,
+	readyNodes map[string]nodeLSMInfo,
 ) string {
 	spoObj, err := c.dyn.Resource(gvr).Get(ctx, crName, metav1.GetOptions{})
 	if err != nil {
@@ -1582,6 +1585,10 @@ func (c *Controller) verifySPOObjectInstalled(
 	if statusStr == "Installed" && ready && reason == "Available" {
 		return ""
 	}
+	wantLSM := "apparmor"
+	if gvr == SELinuxProfileGVR {
+		wantLSM = "selinux"
+	}
 	installedNodes := 0
 	pendingOrError := 0
 	for i := range nodeStatuses {
@@ -1590,6 +1597,13 @@ func (c *Controller) verifySPOObjectInstalled(
 		lbl := strings.TrimSpace(ns.GetLabels()["spo.x-k8s.io/profile-id"])
 		if pName != crName && lbl != profileIDLabel {
 			continue
+		}
+		nodeName, _, _ := unstructured.NestedString(ns.Object, "spec", "nodeName")
+		if nodeName != "" && len(readyNodes) > 0 {
+			ni, ok := readyNodes[nodeName]
+			if !ok || ni.lsm != wantLSM {
+				continue
+			}
 		}
 		st, _, _ := unstructured.NestedString(ns.Object, "status", "status")
 		if strings.EqualFold(st, "Installed") {
