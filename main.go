@@ -200,9 +200,17 @@ func main() {
 			spoRestCfg.Timeout = 15 * time.Second
 			if kClient, kErr := kubernetes.NewForConfig(spoRestCfg); kErr == nil {
 				spoK8s = kClient
+			} else {
+				logger.L().Ctx(ctx).Warning("creating SPO typed k8s client", helpers.Error(kErr))
 			}
-			if dClient, dErr := dynamic.NewForConfig(spoRestCfg); dErr == nil {
+			spoDynCfg := restclient.CopyConfig(spoRestCfg)
+			spoDynCfg.RateLimiter = nil
+			spoDynCfg.AcceptContentTypes = "application/json"
+			spoDynCfg.ContentType = "application/json"
+			if dClient, dErr := dynamic.NewForConfig(spoDynCfg); dErr == nil {
 				spoDyn = dClient
+			} else {
+				logger.L().Ctx(ctx).Warning("creating SPO dynamic k8s client", helpers.Error(dErr))
 			}
 		}
 		if spoConfig.ReconcileInterval <= 0 || spoConfig.ReconcileInterval > 5*time.Second {
