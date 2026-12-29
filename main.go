@@ -194,6 +194,7 @@ func main() {
 		spoDyn := k8sApi.DynamicClient
 		if k8sApi.K8SConfig != nil {
 			spoRestCfg := restclient.CopyConfig(k8sApi.K8SConfig)
+			spoRestCfg.RateLimiter = nil
 			spoRestCfg.QPS = 50
 			spoRestCfg.Burst = 100
 			spoRestCfg.Timeout = 15 * time.Second

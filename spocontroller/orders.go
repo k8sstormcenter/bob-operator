@@ -3,6 +3,7 @@ package spocontroller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -408,9 +409,7 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 		if dErr := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns).Delete(ctx, attName, metav1.DeleteOptions{}); dErr != nil && !apierrors.IsNotFound(dErr) {
 			return status.Errorf(codes.Internal, "deleting AppArmorAttachment %s/%s: %v", ns, attName, dErr)
 		}
-		if _, sErr := c.Step(ctx); sErr != nil {
-			logger.L().Ctx(ctx).Warning("post-detach reconcile tick warning", helpers.Error(sErr))
-		}
+		c.NotifyFollowup()
 		logger.L().Info("executed LSM detach order",
 			helpers.String("namespace", ns),
 			helpers.String("workload", canonKind+"/"+wlName),
@@ -492,50 +491,48 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 		}
 	}
 
+	// Ensure the target workload's SPO profile is staged before reconciling the attachment, without blocking on full-cluster Step().
+	if sErr := c.stageSingleWorkload(ctx, ns, canonKind, wlName, ctr); sErr != nil {
+		return status.Errorf(codes.Internal, "staging profile for %s/%s/%s: %v", ns, canonKind, wlName, sErr)
+	}
+
 	for attempt := 0; attempt < 2; attempt++ {
-		res, sErr := c.Step(ctx)
+		out, matched, sErr := c.reconcileSingleAttachment(ctx, ns, attName)
 		if sErr != nil {
 			return status.Errorf(codes.Internal, "reconciling attachment %s/%s: %v", ns, attName, sErr)
-		}
-		matched := false
-		for _, out := range res.Attachments {
-			if out.Namespace != ns || out.Name != attName {
-				continue
-			}
-			matched = true
-			if out.Phase == "Error" {
-				return status.Errorf(codes.FailedPrecondition, "%s", out.Message)
-			}
-			if out.Phase == "Blocked" {
-				if strings.Contains(out.Message, "is not yet installed on eligible nodes") || strings.Contains(out.Message, "not found") {
-					if attempt < 1 {
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case <-time.After(250 * time.Millisecond):
-						}
-						break
-					}
-					c.NotifyFollowup()
-					// Keep AppArmorAttachment queued so the reconcile loop applies it as soon as spod finishes installing.
-					logger.L().Info("queued LSM mode switch waiting for spod profile installation",
-						helpers.String("namespace", ns),
-						helpers.String("attachment", attName),
-						helpers.String("mode", mode))
-					return nil
-				}
-				return status.Errorf(codes.FailedPrecondition, "%s", out.Message)
-			}
-			logger.L().Info("executed LSM mode switch order",
-				helpers.String("namespace", ns),
-				helpers.String("attachment", attName),
-				helpers.String("mode", mode),
-				helpers.String("profile", out.AppliedProfile))
-			return nil
 		}
 		if !matched {
 			break
 		}
+		if out.Phase == "Error" {
+			return status.Errorf(codes.FailedPrecondition, "%s", out.Message)
+		}
+		if out.Phase == "Blocked" {
+			if strings.Contains(out.Message, "is not yet installed on eligible nodes") || strings.Contains(out.Message, "not found") {
+				if attempt < 1 {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(250 * time.Millisecond):
+					}
+					continue
+				}
+				c.NotifyFollowup()
+				// Keep AppArmorAttachment queued so the reconcile loop applies it as soon as spod finishes installing.
+				logger.L().Info("queued LSM mode switch waiting for spod profile installation",
+					helpers.String("namespace", ns),
+					helpers.String("attachment", attName),
+					helpers.String("mode", mode))
+				return nil
+			}
+			return status.Errorf(codes.FailedPrecondition, "%s", out.Message)
+		}
+		logger.L().Info("executed LSM mode switch order",
+			helpers.String("namespace", ns),
+			helpers.String("attachment", attName),
+			helpers.String("mode", mode),
+			helpers.String("profile", out.AppliedProfile))
+		return nil
 	}
 	return nil
 }
@@ -567,7 +564,7 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 		if dErr := rpClient.Delete(ctx, overlayName, metav1.DeleteOptions{}); dErr != nil && !apierrors.IsNotFound(dErr) {
 			return status.Errorf(codes.Internal, "deleting overlay RuntimeProfile %s/%s: %v", ns, overlayName, dErr)
 		}
-		if _, sErr := c.Step(ctx); sErr != nil {
+		if sErr := c.stageSingleWorkload(ctx, ns, ord.WorkloadKind, wlName, ctr); sErr != nil {
 			return status.Errorf(codes.Internal, "reconciling after overlay delete %s/%s: %v", ns, overlayName, sErr)
 		}
 		_ = c.rollForwardExistingAttachment(ctx, ns, wlName, ctr, "pixie-ui")
@@ -668,12 +665,8 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 		}
 	}
 
-	res, sErr := c.Step(ctx)
-	if sErr != nil {
-		return status.Errorf(codes.Internal, "reconciling after overlay apply %s/%s: %v", ns, overlayName, sErr)
-	}
-	if len(res.StageErrors) > 0 {
-		return status.Errorf(codes.Internal, "staging profiles with overlay %s/%s: %s", ns, overlayName, strings.Join(res.StageErrors, "; "))
+	if sErr := c.stageSingleWorkload(ctx, ns, ord.WorkloadKind, wlName, ctr); sErr != nil {
+		return status.Errorf(codes.Internal, "staging profiles with overlay %s/%s: %v", ns, overlayName, sErr)
 	}
 	if rErr := c.rollForwardExistingAttachment(ctx, ns, wlName, ctr, actor); rErr != nil {
 		logger.L().Ctx(ctx).Warning("rolling forward existing attachment after overlay apply",
@@ -681,6 +674,7 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 			helpers.String("workload", wlName),
 			helpers.Error(rErr))
 	}
+	c.NotifyFollowup()
 	logger.L().Info("executed LSM overlay apply order",
 		helpers.String("namespace", ns),
 		helpers.String("overlay", overlayName))
@@ -789,17 +783,181 @@ func (c *Controller) rollForwardExistingAttachment(ctx context.Context, ns, wlNa
 		return uErr
 	}
 
-	// Single quick step in case spod already marked the new profile Installed; otherwise followup reconcile applies it.
-	res, sErr := c.Step(ctx)
+	// Single quick targeted attachment reconcile in case spod already marked the new profile Installed; otherwise followup reconcile applies it.
+	out, matched, sErr := c.reconcileSingleAttachment(ctx, ns, attName)
 	if sErr != nil {
 		c.NotifyFollowup()
 		return nil
 	}
-	for _, out := range res.Attachments {
-		if out.Namespace == ns && out.Name == attName && out.Phase == "Applied" {
-			return nil
-		}
+	if matched && out.Phase == "Applied" {
+		return nil
 	}
 	c.NotifyFollowup()
 	return nil
+}
+
+func (c *Controller) loadNamespaceInputs(ctx context.Context, ns string) ([]corev1.Pod, []*sbob.RuntimeProfile, map[string]string, error) {
+	var pods []corev1.Pod
+	if podList, pErr := c.k8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{}); pErr == nil && podList != nil {
+		for i := range podList.Items {
+			if podList.Items[i].DeletionTimestamp == nil {
+				pods = append(pods, podList.Items[i])
+			}
+		}
+	}
+	rsOwners := map[string]string{}
+	if rsList, rErr := c.k8s.AppsV1().ReplicaSets(ns).List(ctx, metav1.ListOptions{}); rErr == nil && rsList != nil {
+		for i := range rsList.Items {
+			rs := &rsList.Items[i]
+			for _, ref := range rs.OwnerReferences {
+				if strings.EqualFold(ref.Kind, "Deployment") {
+					rsOwners[ns+"/"+rs.Name] = ref.Name
+					if ref.Controller != nil && *ref.Controller {
+						break
+					}
+				}
+			}
+		}
+	}
+	rpList, err := c.dyn.Resource(RuntimeProfileGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+		return nil, nil, nil, fmt.Errorf("listing RuntimeProfiles in %s: %w", ns, err)
+	}
+	var profiles []*sbob.RuntimeProfile
+	if rpList != nil {
+		for i := range rpList.Items {
+			if rp, pErr := parseRuntimeProfileUnstructured(&rpList.Items[i]); pErr == nil && rp != nil {
+				profiles = append(profiles, rp)
+			}
+		}
+	}
+	return pods, profiles, rsOwners, nil
+}
+
+func (c *Controller) stageSingleWorkload(ctx context.Context, ns, rawKind, wlName, ctr string) error {
+	hasAA, aaErr := c.resourceServed(ctx, AppArmorProfileGVR)
+	if aaErr != nil {
+		return aaErr
+	}
+	hasSel, selErr := c.resourceServed(ctx, SELinuxProfileGVR)
+	if selErr != nil {
+		return selErr
+	}
+	if !hasAA && !hasSel {
+		return nil
+	}
+
+	var candidateKinds []string
+	if strings.TrimSpace(rawKind) != "" {
+		ck, err := canonicalWorkloadKind(rawKind)
+		if err != nil {
+			return err
+		}
+		candidateKinds = []string{ck}
+	} else {
+		candidateKinds = []string{"deployment", "statefulset", "daemonset"}
+	}
+
+	var foundKind string
+	var tpl corev1.PodTemplateSpec
+	for _, ck := range candidateKinds {
+		t, _, err := c.getWorkloadAccessor(ctx, ns, ck, wlName)
+		if err == nil {
+			foundKind = ck
+			tpl = t
+			break
+		}
+	}
+	if foundKind == "" {
+		return nil
+	}
+
+	pods, profiles, rsOwners, err := c.loadNamespaceInputs(ctx, ns)
+	if err != nil {
+		return err
+	}
+	wl := boundWorkload{ns: ns, kind: foundKind, name: wlName, template: tpl}
+	bindVal, bErr := resolveBinding(wl, pods, profiles, rsOwners)
+	if bErr != nil {
+		return bErr
+	}
+	if bindVal == "" {
+		return nil
+	}
+
+	var nodeStatuses []unstructured.Unstructured
+	if nsList, nErr := c.dyn.Resource(NodeStatusGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); nErr == nil && nsList != nil {
+		nodeStatuses = nsList.Items
+	}
+	readyNodes := c.listReadyNodeLSMs(ctx, nodeStatuses)
+	wlAA, wlSel := resolveWorkloadLSMs(wl, pods, readyNodes, rsOwners, hasAA, hasSel)
+	if !wlAA && !wlSel {
+		return nil
+	}
+
+	rpCache := map[string]*sbob.RuntimeProfile{}
+	for _, ct := range wl.template.Spec.Containers {
+		if ctr != "" && ct.Name != ctr {
+			continue
+		}
+		if _, err := c.stageContainer(ctx, wl, ct, bindVal, profiles, wlAA, wlSel, rpCache); err != nil {
+			return fmt.Errorf("%s/%s/%s (%s): %w", wl.ns, wl.kind, wl.name, ct.Name, err)
+		}
+	}
+	return nil
+}
+
+func (c *Controller) reconcileSingleAttachment(ctx context.Context, ns, attName string) (AttachmentOutcome, bool, error) {
+	hasAA, aaErr := c.resourceServed(ctx, AppArmorProfileGVR)
+	if aaErr != nil {
+		return AttachmentOutcome{}, false, aaErr
+	}
+	hasSel, selErr := c.resourceServed(ctx, SELinuxProfileGVR)
+	if selErr != nil {
+		return AttachmentOutcome{}, false, selErr
+	}
+	if !hasAA && !hasSel {
+		return AttachmentOutcome{}, false, nil
+	}
+
+	attObj, err := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns).Get(ctx, attName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return AttachmentOutcome{}, false, nil
+		}
+		return AttachmentOutcome{}, false, err
+	}
+
+	excluded := DefaultExcludedNamespaces()
+	isExcluded := func(n string) bool {
+		return excluded[n] || (c.skipNamespace != nil && c.skipNamespace(n))
+	}
+
+	pods, profiles, rsOwners, err := c.loadNamespaceInputs(ctx, ns)
+	if err != nil {
+		return AttachmentOutcome{}, true, err
+	}
+	var nodeStatuses []unstructured.Unstructured
+	if nsList, nErr := c.dyn.Resource(NodeStatusGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); nErr == nil && nsList != nil {
+		nodeStatuses = nsList.Items
+	}
+	readyNodes := c.listReadyNodeLSMs(ctx, nodeStatuses)
+	rpCache := map[string]*sbob.RuntimeProfile{}
+	out, recErr := c.reconcileAttachment(
+		ctx,
+		attObj,
+		hasAA,
+		hasSel,
+		nodeStatuses,
+		readyNodes,
+		isExcluded,
+		map[string][]corev1.Pod{ns: pods},
+		map[string][]*sbob.RuntimeProfile{ns: profiles},
+		rsOwners,
+		rpCache,
+	)
+	if recErr != nil {
+		return out, true, recErr
+	}
+	return out, true, nil
 }

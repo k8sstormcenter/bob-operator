@@ -2067,6 +2067,9 @@ func (c *Controller) cleanupGVR(ctx context.Context, gvr schema.GroupVersionReso
 	deleted := 0
 	for i := range list.Items {
 		item := &list.Items[i]
+		if item.GetDeletionTimestamp() != nil {
+			continue
+		}
 		name := item.GetName()
 		selType := name + ".process"
 		legacySelType := strings.ReplaceAll(name, "-", "_") + ".process"
