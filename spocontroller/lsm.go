@@ -137,6 +137,103 @@ type lsmProfileLine struct {
 	SELinuxMapNote  string `json:"selinux_map_note"`
 }
 
+func CanonicalSBoBPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if !strings.HasPrefix(trimmed, "/") || trimmed == "/" {
+		return trimmed
+	}
+	segs := strings.Split(trimmed, "/")
+	changed := false
+	for i := 1; i < len(segs); i++ {
+		s := segs[i]
+		if s == "" || s == "*" || s == "**" {
+			continue
+		}
+		if strings.Contains(s, "?*") || strings.Contains(s, "*") || strings.Contains(s, dynWildcard) {
+			norm := strings.ReplaceAll(s, "?*", dynWildcard)
+			norm = strings.ReplaceAll(norm, "*", dynWildcard)
+			for strings.Contains(norm, dynWildcard+dynWildcard) {
+				norm = strings.ReplaceAll(norm, dynWildcard+dynWildcard, dynWildcard)
+			}
+			if norm != s {
+				segs[i] = norm
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return trimmed
+	}
+	return strings.Join(segs, "/")
+}
+
+func sameSBoBOrSPOPath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if CanonicalSBoBPath(a) == CanonicalSBoBPath(b) {
+		return true
+	}
+	ga, errA := SPOGlob(a)
+	gb, errB := SPOGlob(b)
+	return errA == nil && errB == nil && len(ga) > 0 && slices.Equal(ga, gb)
+}
+
+func extractLeadingPathFromArgsRegex(reStr string) string {
+	if !strings.HasPrefix(reStr, "/") {
+		return ""
+	}
+	var out strings.Builder
+	for i := 0; i < len(reStr); i++ {
+		c := reStr[i]
+		if c == '\\' {
+			if i+1 >= len(reStr) {
+				break
+			}
+			next := reStr[i+1]
+			switch next {
+			case '.', '-', '_', '/', '+', '@':
+				out.WriteByte(next)
+				i++
+				continue
+			default:
+				return out.String()
+			}
+		}
+		switch c {
+		case ' ', '\t', '\n', '\r', '(', ')', '[', ']', '{', '}', '*', '+', '?', '|', '^', '$':
+			s := out.String()
+			if len(s) > 1 && strings.HasPrefix(s, "/") {
+				return s
+			}
+			return ""
+		default:
+			out.WriteByte(c)
+		}
+	}
+	s := out.String()
+	if len(s) > 1 && strings.HasPrefix(s, "/") {
+		return s
+	}
+	return ""
+}
+
+func matchesAnyCanonicalPath(path string, set map[string]bool) bool {
+	if len(set) == 0 {
+		return false
+	}
+	canon := CanonicalSBoBPath(path)
+	if set[path] || set[canon] {
+		return true
+	}
+	for k := range set {
+		if sameSBoBOrSPOPath(path, k) {
+			return true
+		}
+	}
+	return false
+}
+
 func FromProfile(shadow, subtract *sbob.RuntimeProfile) *Model {
 	src := strings.TrimPrefix(shadow.Metadata.Namespace+"/"+shadow.Metadata.Name, "/")
 	src = strings.NewReplacer("\n", " ", "\r", " ", "\x00", " ").Replace(src)
@@ -144,29 +241,18 @@ func FromProfile(shadow, subtract *sbob.RuntimeProfile) *Model {
 
 	de, df, dc := collectSubtracts(shadow, subtract)
 
-	execs := map[string]bool{}
-	for _, e := range shadow.Spec.Execs {
-		if !strings.HasPrefix(e.Path, "/") || strings.ContainsAny(e.Path, "\n\r\x00") || match.UnmatchablePath(e.Path) {
-			continue
-		}
-		if !de[e.Path] {
-			execs[e.Path] = true
-		}
-		if len(e.Args) > 0 && strings.HasPrefix(e.Args[0], "/") && !strings.ContainsAny(e.Args[0], "\n\r\x00") && e.Args[0] != e.Path && !match.UnmatchablePath(e.Args[0]) && !de[e.Args[0]] {
-			execs[e.Args[0]] = true
-		}
-	}
-	m.Execs = sortedKeys(execs)
-
 	files := map[string]*FileRule{}
+	validOpenCanon := map[string]bool{}
 	for _, o := range shadow.Spec.Opens {
-		if !strings.HasPrefix(o.Path, "/") || strings.ContainsAny(o.Path, "\n\r\x00") || match.UnmatchablePath(o.Path) || df[o.Path] {
+		if !strings.HasPrefix(o.Path, "/") || strings.ContainsAny(o.Path, "\n\r\x00") || match.UnmatchablePath(o.Path) || matchesAnyCanonicalPath(o.Path, df) {
 			continue
 		}
-		r := files[o.Path]
+		canonPath := CanonicalSBoBPath(o.Path)
+		validOpenCanon[canonPath] = true
+		r := files[canonPath]
 		if r == nil {
-			r = &FileRule{Path: o.Path}
-			files[o.Path] = r
+			r = &FileRule{Path: canonPath}
+			files[canonPath] = r
 		}
 		wrote := false
 		for _, fl := range o.Flags {
@@ -185,7 +271,7 @@ func FromProfile(shadow, subtract *sbob.RuntimeProfile) *Model {
 		if wrote {
 			r.Write = true
 		}
-		if r.Read && isSharedObject(o.Path) {
+		if r.Read && isSharedObject(canonPath) {
 			r.Map = true
 		}
 		if !r.Write && !r.Map {
@@ -195,6 +281,36 @@ func FromProfile(shadow, subtract *sbob.RuntimeProfile) *Model {
 	for _, p := range sortedKeys(files) {
 		m.Files = append(m.Files, *files[p])
 	}
+
+	execs := map[string]bool{}
+	addExec := func(cand string) {
+		if !strings.HasPrefix(cand, "/") || strings.ContainsAny(cand, "\n\r\x00") || match.UnmatchablePath(cand) {
+			return
+		}
+		if matchesAnyCanonicalPath(cand, de) {
+			return
+		}
+		execs[CanonicalSBoBPath(cand)] = true
+	}
+	for _, e := range shadow.Spec.Execs {
+		if !strings.HasPrefix(e.Path, "/") || strings.ContainsAny(e.Path, "\n\r\x00") || match.UnmatchablePath(e.Path) {
+			continue
+		}
+		addExec(e.Path)
+		if len(e.Args) > 0 && e.Args[0] != e.Path {
+			addExec(e.Args[0])
+		}
+		for i := 1; i < len(e.Args); i++ {
+			arg := e.Args[i]
+			if strings.HasPrefix(arg, "/") && validOpenCanon[CanonicalSBoBPath(arg)] {
+				addExec(arg)
+			}
+		}
+		if cand := extractLeadingPathFromArgsRegex(e.ArgsRegex); cand != "" && validOpenCanon[CanonicalSBoBPath(cand)] {
+			addExec(cand)
+		}
+	}
+	m.Execs = sortedKeys(execs)
 
 	caps := map[string]bool{}
 	for _, c := range shadow.Spec.Capabilities {
@@ -233,12 +349,12 @@ func collectSubtracts(shadow, subtract *sbob.RuntimeProfile) (map[string]bool, m
 		}
 		for _, e := range src.Spec.Subtract.Execs {
 			if strings.HasPrefix(e.Path, "/") && !strings.ContainsAny(e.Path, "\n\r\x00") && !match.UnmatchablePath(e.Path) && len(e.Args) == 0 && e.ArgsRegex == "" {
-				de[e.Path] = true
+				de[CanonicalSBoBPath(e.Path)] = true
 			}
 		}
 		for _, o := range src.Spec.Subtract.Opens {
 			if strings.HasPrefix(o.Path, "/") && !strings.ContainsAny(o.Path, "\n\r\x00") && !match.UnmatchablePath(o.Path) && len(o.Processes) == 0 {
-				df[o.Path] = true
+				df[CanonicalSBoBPath(o.Path)] = true
 			}
 		}
 		for _, c := range src.Spec.Subtract.Capabilities {
@@ -1011,9 +1127,17 @@ func SPOGlob(path string) ([]string, error) {
 }
 
 func spoLiteralOrDynSegment(path, s string) (string, error) {
-	parts := []string{s}
-	if !strings.Contains(s, dynWildcard+dynWildcard) {
-		parts = strings.Split(s, dynWildcard)
+	normSeg := s
+	if strings.Contains(normSeg, "?*") || strings.Contains(normSeg, "*") {
+		normSeg = strings.ReplaceAll(normSeg, "?*", dynWildcard)
+		normSeg = strings.ReplaceAll(normSeg, "*", dynWildcard)
+		for strings.Contains(normSeg, dynWildcard+dynWildcard) {
+			normSeg = strings.ReplaceAll(normSeg, dynWildcard+dynWildcard, dynWildcard)
+		}
+	}
+	parts := []string{normSeg}
+	if !strings.Contains(normSeg, dynWildcard+dynWildcard) {
+		parts = strings.Split(normSeg, dynWildcard)
 	}
 	var seg strings.Builder
 	for j, part := range parts {
@@ -1100,6 +1224,9 @@ func (b *spoBuckets) addFileRule(f FileRule, gs []string, isExec bool) {
 	}
 	if isExec {
 		if !f.Write {
+			if f.Read {
+				b.readOnly = append(b.readOnly, gs...)
+			}
 			return
 		}
 		if f.Read {

@@ -747,3 +747,276 @@ func TestExecuteOrderRetriesOnOptimisticConcurrencyConflict(t *testing.T) {
 		t.Fatalf("expected 1 injected attachment update conflict, got %d", updateConflicts)
 	}
 }
+
+func TestApplyOverlayRoundtrip_WildcardSubtractReallowAndEntrypointScript(t *testing.T) {
+	ctx := context.Background()
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "redis-api", Namespace: "demo-app"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{BindingLabel: "dep-redis-api"}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "redis", Image: "redis:7.2-bookworm"}},
+				},
+			},
+		},
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "ubuntu-vm"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			NodeInfo:   corev1.NodeSystemInfo{OSImage: "Ubuntu 24.04.4 LTS"},
+		},
+	}
+	rp := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "profiles.sbob/v1beta1",
+			"kind":       "RuntimeProfile",
+			"metadata": map[string]any{
+				"name":      "dep-redis-api-redis",
+				"namespace": "demo-app",
+				"annotations": map[string]any{
+					conventions.AnnotationManagedBy: conventions.ValueManagedByUser,
+				},
+			},
+			"spec": map[string]any{
+				"execs": []any{
+					map[string]any{
+						"path":      "/usr/bin/dash",
+						"argsRegex": `/usr/local/bin/docker-entrypoint\.sh( [^ ]*)*`,
+					},
+					map[string]any{
+						"path": "/usr/bin/setpriv",
+						"args": []any{"/usr/bin/setpriv", "--reuid", "redis", "/usr/local/bin/docker-entrypoint.sh", "redis-server"},
+					},
+					map[string]any{"path": "/usr/local/bin/redis-server"},
+				},
+				"opens": []any{
+					map[string]any{"path": "/usr/local/bin/docker-entrypoint.sh", "flags": []any{"O_RDONLY"}},
+					map[string]any{"path": "/proc/⋯/stat", "flags": []any{"O_RDONLY"}},
+					map[string]any{"path": "/data/dump.rdb", "flags": []any{"O_RDONLY"}},
+				},
+			},
+		},
+	}
+
+	k8sClient := fake.NewSimpleClientset(dep, node)
+	dynClient := newFakeDynamic(rp)
+	ctrl := NewController(k8sClient, dynClient, config.SPOControllerConfig{
+		Enabled:    true,
+		SPOVersion: "v1.1.3",
+	}, nil)
+
+	markAllInstalled := func() string {
+		t.Helper()
+		aaList, err := dynClient.Resource(AppArmorProfileGVR).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("listing AppArmorProfiles: %v", err)
+		}
+		var complainName string
+		for i := range aaList.Items {
+			item := &aaList.Items[i]
+			item.Object["status"] = map[string]any{"status": "Installed"}
+			if _, err := dynClient.Resource(AppArmorProfileGVR).Update(ctx, item, metav1.UpdateOptions{}); err != nil {
+				t.Fatalf("marking %s installed: %v", item.GetName(), err)
+			}
+			nsObj := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "security-profiles-operator.x-k8s.io/v1",
+					"kind":       "SecurityProfileNodeStatus",
+					"metadata": map[string]any{
+						"name":      "ubuntu-vm-" + item.GetName(),
+						"namespace": "security-profiles-operator",
+						"labels":    map[string]any{"spo.x-k8s.io/profile-id": "AppArmorProfile-" + item.GetName()},
+					},
+					"spec":   map[string]any{"nodeName": "ubuntu-vm", "profileName": item.GetName()},
+					"status": map[string]any{"status": "Installed"},
+				},
+			}
+			_, _ = dynClient.Resource(NodeStatusGVR).Namespace("security-profiles-operator").Create(ctx, nsObj, metav1.CreateOptions{})
+			if strings.HasSuffix(item.GetName(), "-c") {
+				complainName = item.GetName()
+			}
+		}
+		return complainName
+	}
+
+	getLatestComplain := func(expectedProf string) (*unstructured.Unstructured, []string, []string, string) {
+		t.Helper()
+		var obj *unstructured.Unstructured
+		var err error
+		if expectedProf != "" {
+			obj, err = dynClient.Resource(AppArmorProfileGVR).Get(ctx, expectedProf, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("getting AppArmorProfile %s: %v", expectedProf, err)
+			}
+		} else {
+			aaList, lErr := dynClient.Resource(AppArmorProfileGVR).List(ctx, metav1.ListOptions{})
+			if lErr != nil {
+				t.Fatalf("listing AppArmorProfiles: %v", lErr)
+			}
+			for i := range aaList.Items {
+				if strings.HasSuffix(aaList.Items[i].GetName(), "-c") {
+					cp := aaList.Items[i]
+					obj = &cp
+					break
+				}
+			}
+		}
+		if obj == nil {
+			t.Fatal("missing complain AppArmorProfile")
+		}
+		execs, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "abstract", "executable", "allowedExecutables")
+		roPaths, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "abstract", "filesystem", "readOnlyPaths")
+		rwPaths, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "abstract", "filesystem", "readWritePaths")
+		sum := obj.GetAnnotations()[conventions.AnnotationSpecChecksum]
+		_ = rwPaths
+		return obj, execs, roPaths, sum
+	}
+
+	hasLine := func(raw string, wantInSBOB bool, wantSubstr string) bool {
+		return strings.Contains(raw, `"in_sbob":`+map[bool]string{true: "true", false: "false"}[wantInSBOB]) && strings.Contains(raw, wantSubstr)
+	}
+
+	if _, err := ctrl.Step(ctx); err != nil {
+		t.Fatalf("initial Step: %v", err)
+	}
+	initComplain := markAllInstalled()
+	if initComplain == "" {
+		t.Fatal("expected initial complain profile")
+	}
+	initObj, initExecs, initRO, initSum := getLatestComplain(initComplain)
+	if !containsStr(initExecs, "/usr/local/bin/docker-entrypoint.sh") {
+		t.Fatalf("expected /usr/local/bin/docker-entrypoint.sh in allowedExecutables, got %v", initExecs)
+	}
+	if !containsStr(initRO, "/usr/local/bin/docker-entrypoint.sh") {
+		t.Fatalf("expected /usr/local/bin/docker-entrypoint.sh in readOnlyPaths, got %v", initRO)
+	}
+	if !containsStr(initRO, "/proc/?*/stat") {
+		t.Fatalf("expected /proc/?*/stat in initial readOnlyPaths, got %v", initRO)
+	}
+	_ = initObj
+
+	if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+		Op:               "switch_mode",
+		Namespace:        "demo-app",
+		WorkloadKind:     "Deployment",
+		WorkloadName:     "redis-api",
+		Container:        "redis",
+		Mode:             "Complain",
+		LocalhostProfile: initComplain,
+	}); err != nil {
+		t.Fatalf("switch_mode Complain: %v", err)
+	}
+
+	// Subtract /proc/?*/stat when base uses /proc/⋯/stat -> must actually remove from readOnlyPaths and roll checksum.
+	if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+		Op:           "apply_overlay",
+		Namespace:    "demo-app",
+		WorkloadKind: "Deployment",
+		WorkloadName: "redis-api",
+		Container:    "redis",
+		OverlayYAML:  "spec:\n  subtract:\n    opens:\n      - path: \"/proc/?*/stat\"\n",
+	}); err != nil {
+		t.Fatalf("apply_overlay subtract /proc/?*/stat: %v", err)
+	}
+	att1, err := dynClient.Resource(AppArmorAttachmentGVR).Namespace("demo-app").Get(ctx, "redis-api-redis", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting attachment after subtract: %v", err)
+	}
+	subProf, _, _ := unstructured.NestedString(att1.Object, "spec", "localhostProfile")
+	subSum, _, _ := unstructured.NestedString(att1.Object, "spec", "expectedSpecChecksum")
+	if subSum == initSum {
+		t.Fatalf("expected expectedSpecChecksum to change after subtracting /proc/?*/stat (still %s)", subSum)
+	}
+	subObj, _, subRO, _ := getLatestComplain(subProf)
+	if containsStr(subRO, "/proc/?*/stat") {
+		t.Fatalf("/proc/?*/stat must be removed from readOnlyPaths after subtract, got %v", subRO)
+	}
+	rawLinesSub := subObj.GetAnnotations()[annEnforceOverlapWarnings]
+	if strings.Contains(rawLinesSub, `"in_sbob":true,"sbob_syntax":"file: /proc/?*/stat [r]"`) || strings.Contains(rawLinesSub, `"in_sbob":true,"sbob_syntax":"file: /proc/⋯/stat [r]"`) {
+		t.Fatalf("subtracted /proc/?*/stat must not appear as in_sbob:true line: %s", rawLinesSub)
+	}
+	if !hasLine(rawLinesSub, false, "/proc/⋯/stat [r]") {
+		t.Fatalf("expected subtracted /proc/⋯/stat line in enforce-overlap-warnings: %s", rawLinesSub)
+	}
+
+	// Re-allow /proc/⋯/stat -> must strip /proc/?*/stat from overlay subtract and restore readOnlyPaths.
+	if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+		Op:           "apply_overlay",
+		Namespace:    "demo-app",
+		WorkloadKind: "Deployment",
+		WorkloadName: "redis-api",
+		Container:    "redis",
+		OverlayYAML:  "spec:\n  opens:\n    - path: \"/proc/⋯/stat\"\n      flags: [O_RDONLY]\n",
+	}); err != nil {
+		t.Fatalf("apply_overlay re-allow /proc/⋯/stat: %v", err)
+	}
+	ovAfterReallow, err := dynClient.Resource(RuntimeProfileGVR).Namespace("demo-app").Get(ctx, "redis-api-redis-lsm-overlay", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting overlay after re-allow: %v", err)
+	}
+	subOpensRaw, _, _ := unstructured.NestedSlice(ovAfterReallow.Object, "spec", "subtract", "opens")
+	if len(subOpensRaw) != 0 {
+		t.Fatalf("expected /proc/?*/stat stripped from overlay subtract.opens, got %v", subOpensRaw)
+	}
+	att2, _ := dynClient.Resource(AppArmorAttachmentGVR).Namespace("demo-app").Get(ctx, "redis-api-redis", metav1.GetOptions{})
+	reallowProf, _, _ := unstructured.NestedString(att2.Object, "spec", "localhostProfile")
+	reallowSum, _, _ := unstructured.NestedString(att2.Object, "spec", "expectedSpecChecksum")
+	if reallowSum == subSum {
+		t.Fatalf("expected checksum to roll after re-allowing /proc/⋯/stat")
+	}
+	reallowObj, _, reallowRO, _ := getLatestComplain(reallowProf)
+	if !containsStr(reallowRO, "/proc/?*/stat") {
+		t.Fatalf("expected /proc/?*/stat restored to readOnlyPaths, got %v", reallowRO)
+	}
+	if strings.Contains(reallowObj.GetAnnotations()[annEnforceOverlapWarnings], `"in_sbob":false,"sbob_syntax":"file: /proc/⋯/stat [r]"`) {
+		t.Fatalf("re-allowed /proc/⋯/stat must not also appear as subtracted line")
+	}
+
+	// Allow /data/temp-⋯.rdb [rw], then subtract /data/temp-?*.rdb.
+	if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+		Op:           "apply_overlay",
+		Namespace:    "demo-app",
+		WorkloadKind: "Deployment",
+		WorkloadName: "redis-api",
+		Container:    "redis",
+		OverlayYAML:  "spec:\n  opens:\n    - path: \"/data/temp-⋯.rdb\"\n      flags: [O_RDWR]\n",
+	}); err != nil {
+		t.Fatalf("apply_overlay allow /data/temp-⋯.rdb: %v", err)
+	}
+	att3, _ := dynClient.Resource(AppArmorAttachmentGVR).Namespace("demo-app").Get(ctx, "redis-api-redis", metav1.GetOptions{})
+	tempProf, _, _ := unstructured.NestedString(att3.Object, "spec", "localhostProfile")
+	tempObj, _ := dynClient.Resource(AppArmorProfileGVR).Get(ctx, tempProf, metav1.GetOptions{})
+	tempRW, _, _ := unstructured.NestedStringSlice(tempObj.Object, "spec", "abstract", "filesystem", "readWritePaths")
+	if !containsStr(tempRW, "/data/temp-?*.rdb") {
+		t.Fatalf("expected /data/temp-?*.rdb in readWritePaths, got %v", tempRW)
+	}
+
+	if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+		Op:           "apply_overlay",
+		Namespace:    "demo-app",
+		WorkloadKind: "Deployment",
+		WorkloadName: "redis-api",
+		Container:    "redis",
+		OverlayYAML:  "spec:\n  subtract:\n    opens:\n      - path: \"/data/temp-?*.rdb\"\n",
+	}); err != nil {
+		t.Fatalf("apply_overlay subtract /data/temp-?*.rdb: %v", err)
+	}
+	att4, _ := dynClient.Resource(AppArmorAttachmentGVR).Namespace("demo-app").Get(ctx, "redis-api-redis", metav1.GetOptions{})
+	tempSubProf, _, _ := unstructured.NestedString(att4.Object, "spec", "localhostProfile")
+	tempSubObj, _ := dynClient.Resource(AppArmorProfileGVR).Get(ctx, tempSubProf, metav1.GetOptions{})
+	tempSubRW, _, _ := unstructured.NestedStringSlice(tempSubObj.Object, "spec", "abstract", "filesystem", "readWritePaths")
+	if containsStr(tempSubRW, "/data/temp-?*.rdb") {
+		t.Fatalf("expected /data/temp-?*.rdb removed from readWritePaths after subtract, got %v", tempSubRW)
+	}
+}
+
+func containsStr(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
