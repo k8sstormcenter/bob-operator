@@ -813,16 +813,16 @@ func stripOverlayAllowedFromSubtract(base, ov *sbob.RuntimeProfile) *sbob.Runtim
 	allowExecs := map[string]bool{}
 	for _, e := range ov.Spec.Execs {
 		if e.Path != "" {
-			allowExecs[e.Path] = true
+			allowExecs[CanonicalSBoBPath(e.Path)] = true
 		}
 		if len(e.Args) > 0 && strings.HasPrefix(e.Args[0], "/") {
-			allowExecs[e.Args[0]] = true
+			allowExecs[CanonicalSBoBPath(e.Args[0])] = true
 		}
 	}
 	allowOpens := map[string]bool{}
 	for _, o := range ov.Spec.Opens {
 		if o.Path != "" {
-			allowOpens[o.Path] = true
+			allowOpens[CanonicalSBoBPath(o.Path)] = true
 		}
 	}
 	allowCaps := map[string]bool{}
@@ -847,7 +847,7 @@ func stripOverlayAllowedFromSubtract(base, ov *sbob.RuntimeProfile) *sbob.Runtim
 	if len(allowExecs) > 0 && len(sub.Execs) > 0 {
 		kept := sub.Execs[:0]
 		for _, e := range sub.Execs {
-			if !allowExecs[e.Path] {
+			if !matchesAnyCanonicalPath(e.Path, allowExecs) {
 				kept = append(kept, e)
 			}
 		}
@@ -856,7 +856,7 @@ func stripOverlayAllowedFromSubtract(base, ov *sbob.RuntimeProfile) *sbob.Runtim
 	if len(allowOpens) > 0 && len(sub.Opens) > 0 {
 		kept := sub.Opens[:0]
 		for _, o := range sub.Opens {
-			if !allowOpens[o.Path] {
+			if !matchesAnyCanonicalPath(o.Path, allowOpens) {
 				kept = append(kept, o)
 			}
 		}
@@ -889,13 +889,13 @@ func stripSubtractedFromAllows(prev, delta *sbob.RuntimeProfile) *sbob.RuntimePr
 	denyExecs := map[string]bool{}
 	for _, e := range sub.Execs {
 		if e.Path != "" {
-			denyExecs[e.Path] = true
+			denyExecs[CanonicalSBoBPath(e.Path)] = true
 		}
 	}
 	denyOpens := map[string]bool{}
 	for _, o := range sub.Opens {
 		if o.Path != "" {
-			denyOpens[o.Path] = true
+			denyOpens[CanonicalSBoBPath(o.Path)] = true
 		}
 	}
 	denyCaps := map[string]bool{}
@@ -919,7 +919,7 @@ func stripSubtractedFromAllows(prev, delta *sbob.RuntimeProfile) *sbob.RuntimePr
 	if len(denyExecs) > 0 && len(cp.Spec.Execs) > 0 {
 		kept := cp.Spec.Execs[:0]
 		for _, e := range cp.Spec.Execs {
-			if !denyExecs[e.Path] {
+			if !matchesAnyCanonicalPath(e.Path, denyExecs) {
 				kept = append(kept, e)
 			}
 		}
@@ -928,7 +928,7 @@ func stripSubtractedFromAllows(prev, delta *sbob.RuntimeProfile) *sbob.RuntimePr
 	if len(denyOpens) > 0 && len(cp.Spec.Opens) > 0 {
 		kept := cp.Spec.Opens[:0]
 		for _, o := range cp.Spec.Opens {
-			if !denyOpens[o.Path] {
+			if !matchesAnyCanonicalPath(o.Path, denyOpens) {
 				kept = append(kept, o)
 			}
 		}

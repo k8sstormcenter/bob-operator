@@ -697,10 +697,7 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 		return status.Errorf(codes.Internal, "staging profiles with overlay %s/%s: %v", ns, overlayName, sErr)
 	}
 	if rErr := c.rollForwardExistingAttachment(ctx, ns, wlName, ctr, actor); rErr != nil {
-		logger.L().Ctx(ctx).Warning("rolling forward existing attachment after overlay apply",
-			helpers.String("namespace", ns),
-			helpers.String("workload", wlName),
-			helpers.Error(rErr))
+		return status.Errorf(codes.Internal, "rolling forward attachment after overlay apply: %v", rErr)
 	}
 	c.NotifyFollowup()
 	logger.L().Info("executed LSM overlay apply order",
