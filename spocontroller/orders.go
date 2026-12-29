@@ -2,6 +2,7 @@ package spocontroller
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"strings"
 	"sync"
@@ -491,7 +492,7 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 		}
 	}
 
-	for attempt := 0; attempt < 6; attempt++ {
+	for attempt := 0; attempt < 2; attempt++ {
 		res, sErr := c.Step(ctx)
 		if sErr != nil {
 			return status.Errorf(codes.Internal, "reconciling attachment %s/%s: %v", ns, attName, sErr)
@@ -507,14 +508,15 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 			}
 			if out.Phase == "Blocked" {
 				if strings.Contains(out.Message, "is not yet installed on eligible nodes") || strings.Contains(out.Message, "not found") {
-					if attempt < 5 {
+					if attempt < 1 {
 						select {
 						case <-ctx.Done():
 							return ctx.Err()
-						case <-time.After(500 * time.Millisecond):
+						case <-time.After(250 * time.Millisecond):
 						}
 						break
 					}
+					c.NotifyFollowup()
 					// Keep AppArmorAttachment queued so the reconcile loop applies it as soon as spod finishes installing.
 					logger.L().Info("queued LSM mode switch waiting for spod profile installation",
 						helpers.String("namespace", ns),
@@ -569,6 +571,7 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 			return status.Errorf(codes.Internal, "reconciling after overlay delete %s/%s: %v", ns, overlayName, sErr)
 		}
 		_ = c.rollForwardExistingAttachment(ctx, ns, wlName, ctr, "pixie-ui")
+		c.NotifyFollowup()
 		return nil
 	}
 
@@ -617,6 +620,31 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 	} else if gErr != nil {
 		return status.Errorf(codes.Internal, "getting overlay RuntimeProfile %s/%s: %v", ns, overlayName, gErr)
 	} else {
+		deltaU := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": RuntimeProfileGVR.Group + "/" + RuntimeProfileGVR.Version,
+				"kind":       "RuntimeProfile",
+				"metadata": map[string]any{
+					"name":      overlayName,
+					"namespace": ns,
+				},
+				"spec": specObj,
+			},
+		}
+		deltaRP, dErr := parseRuntimeProfileUnstructured(deltaU)
+		if dErr != nil {
+			return status.Errorf(codes.InvalidArgument, "validating updated overlay RuntimeProfile: %v", dErr)
+		}
+		mergedSpecObj := specObj
+		if prevRP, pErr := parseRuntimeProfileUnstructured(existing); pErr == nil && prevRP != nil {
+			mergedRP := mergeOverlayDelta(prevRP, deltaRP)
+			if rawMerged, mErr := json.Marshal(mergedRP.Spec); mErr == nil {
+				var asMap map[string]any
+				if uErr := json.Unmarshal(rawMerged, &asMap); uErr == nil && asMap != nil {
+					mergedSpecObj = asMap
+				}
+			}
+		}
 		cp := existing.DeepCopy()
 		lbl := cp.GetLabels()
 		if lbl == nil {
@@ -631,7 +659,7 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 		ann[conventions.AnnotationManagedBy] = conventions.ValueManagedByUser
 		ann[AnnotationRequested] = actor
 		cp.SetAnnotations(ann)
-		cp.Object["spec"] = specObj
+		cp.Object["spec"] = mergedSpecObj
 		if _, err := parseRuntimeProfileUnstructured(cp); err != nil {
 			return status.Errorf(codes.InvalidArgument, "validating updated overlay RuntimeProfile: %v", err)
 		}
@@ -761,22 +789,17 @@ func (c *Controller) rollForwardExistingAttachment(ctx context.Context, ns, wlNa
 		return uErr
 	}
 
-	// Best-effort quick step if spod already marked the new profile Installed; otherwise background tick applies it.
-	for attempt := 0; attempt < 4; attempt++ {
-		res, sErr := c.Step(ctx)
-		if sErr != nil {
+	// Single quick step in case spod already marked the new profile Installed; otherwise followup reconcile applies it.
+	res, sErr := c.Step(ctx)
+	if sErr != nil {
+		c.NotifyFollowup()
+		return nil
+	}
+	for _, out := range res.Attachments {
+		if out.Namespace == ns && out.Name == attName && out.Phase == "Applied" {
 			return nil
-		}
-		for _, out := range res.Attachments {
-			if out.Namespace == ns && out.Name == attName && out.Phase == "Applied" {
-				return nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(400 * time.Millisecond):
 		}
 	}
+	c.NotifyFollowup()
 	return nil
 }

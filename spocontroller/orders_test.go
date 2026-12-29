@@ -359,3 +359,249 @@ func TestAuthorizeCaller_AllowsCachedVizierCNIPodIPAndDeniesHostNetworkOrNodeIPs
 		t.Fatalf("rate-limited cache miss performed %d extra K8s API actions, want 0", got-actionsBefore)
 	}
 }
+
+func TestOrderGRPCServer_SELinuxOverlaySubtractOverrideAndIncrementalRollForward(t *testing.T) {
+	ctx := context.Background()
+	imgDigest := "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "redis-api", Namespace: "demo-app"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{
+						"app":        "redis-api",
+						BindingLabel: "redis-api-redis",
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "redis",
+						Image: "redis:7.2@" + imgDigest,
+					}},
+				},
+			},
+		},
+	}
+	selNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "rocky9-selinux-1",
+			Labels: map[string]string{"kubernetes.io/hostname": "rocky9-selinux-1"},
+		},
+		Status: corev1.NodeStatus{
+			NodeInfo:   corev1.NodeSystemInfo{OSImage: "Rocky Linux 9.9 (Blue Onyx)"},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	kelvinPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kelvin-abc123",
+			Namespace: "pl",
+			Labels:    map[string]string{"name": "kelvin"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.42.0.55"},
+	}
+
+	// Base SBoB has ingress 6379/TCP AND subtract.egress 6379/TCP (exact Rocky 9 scenario).
+	rpObj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "profiles.sbob/v1beta1",
+			"kind":       "RuntimeProfile",
+			"metadata": map[string]any{
+				"name":      "redis-api-redis",
+				"namespace": "demo-app",
+				"annotations": map[string]any{
+					conventions.AnnotationManagedBy: conventions.ValueManagedByUser,
+				},
+			},
+			"spec": map[string]any{
+				"capabilities": []any{"net_admin"},
+				"ingress": []any{
+					map[string]any{
+						"ports": []any{map[string]any{"protocol": "TCP", "port": int64(6379)}},
+					},
+				},
+				"subtract": map[string]any{
+					"egress": []any{
+						map[string]any{
+							"ports": []any{map[string]any{"protocol": "TCP", "port": int64(6379)}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	k8sClient := fake.NewSimpleClientset(dep, selNode, kelvinPod)
+	dynClient := newFakeDynamic(rpObj)
+	ctrl := NewController(k8sClient, dynClient, config.SPOControllerConfig{
+		Enabled:    true,
+		SPOVersion: "v1.1.3",
+	}, nil)
+
+	if _, err := ctrl.Step(ctx); err != nil {
+		t.Fatalf("initial Step: %v", err)
+	}
+
+	markAllSELinuxInstalled := func() string {
+		selList, err := dynClient.Resource(SELinuxProfileGVR).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("listing SelinuxProfiles: %v", err)
+		}
+		var latestComplain string
+		for i := range selList.Items {
+			name := selList.Items[i].GetName()
+			if strings.HasSuffix(name, "-c") {
+				latestComplain = name
+			}
+			nsName := "ns-" + name
+			nsObj := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "security-profiles-operator.x-k8s.io/v1",
+					"kind":       "SecurityProfileNodeStatus",
+					"metadata": map[string]any{
+						"name":      nsName,
+						"namespace": "security-profiles-operator",
+						"labels": map[string]any{
+							"spo.x-k8s.io/profile-id": "SelinuxProfile-" + name,
+						},
+					},
+					"spec": map[string]any{
+						"nodeName":    "rocky9-selinux-1",
+						"profileName": name,
+					},
+					"status": map[string]any{
+						"status": "Installed",
+					},
+				},
+			}
+			_, _ = dynClient.Resource(NodeStatusGVR).Namespace("security-profiles-operator").Create(ctx, nsObj, metav1.CreateOptions{})
+		}
+		return latestComplain
+	}
+
+	initComplainCR := markAllSELinuxInstalled()
+	if initComplainCR == "" {
+		t.Fatal("expected initial complain SelinuxProfile")
+	}
+
+	grpcSrv := newOrderGRPCServer(ctrl, true)
+	ts := httptest.NewServer(h2c.NewHandler(grpcSrv, &http2.Server{}))
+	defer ts.Close()
+	defer grpcSrv.Stop()
+
+	conn, err := grpc.NewClient(strings.TrimPrefix(ts.URL, "http://"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer conn.Close()
+	client := colmetricspb.NewMetricsServiceClient(conn)
+	authCtx := metadata.AppendToOutgoingContext(ctx, LSMClientHeader, LSMClientHeaderVal)
+
+	// 1. Attach initial SELinux Complain profile.
+	_, err = client.Export(authCtx, buildOrderExportReq(map[string]string{
+		"op":                    "switch_mode",
+		"namespace":             "demo-app",
+		"workload_kind":         "Deployment",
+		"workload_name":         "redis-api",
+		"container":             "redis",
+		"mode":                  "Complain",
+		"localhost_profile":     initComplainCR + ".process",
+		"expected_image_digest": imgDigest,
+	}), grpc.UseCompressor(gzip.Name))
+	if err != nil {
+		t.Fatalf("switch_mode SELinux Complain failed: %v", err)
+	}
+	updatedDep, _ := k8sClient.AppsV1().Deployments("demo-app").Get(ctx, "redis-api", metav1.GetOptions{})
+	if !containerHasSELinuxType(updatedDep.Spec.Template.Spec.Containers[0], initComplainCR+".process") {
+		t.Fatalf("expected initial SELinux type %s.process, got %+v", initComplainCR, updatedDep.Spec.Template.Spec.Containers[0].SecurityContext)
+	}
+
+	// 2. Click 1: Allow previously-subtracted egress 6379/TCP via apply_overlay.
+	overlayClick1 := strings.Join([]string{
+		"apiVersion: profiles.sbob/v1beta1",
+		"kind: RuntimeProfile",
+		"metadata:",
+		"  name: redis-api-redis-lsm-overlay",
+		"  namespace: demo-app",
+		"  labels:",
+		"    sbob/fragment-class: overlay",
+		"  annotations:",
+		"    sbob/managed-by: User",
+		"spec:",
+		"  egress:",
+		"    - ports:",
+		"        - protocol: TCP",
+		"          port: 6379",
+	}, "\n")
+	_, err = client.Export(authCtx, buildOrderExportReq(map[string]string{
+		"op":                    "apply_overlay",
+		"namespace":             "demo-app",
+		"workload_kind":         "Deployment",
+		"workload_name":         "redis-api",
+		"container":             "redis",
+		"expected_image_digest": imgDigest,
+		"overlay_yaml":          overlayClick1,
+	}), grpc.UseCompressor(gzip.Name))
+	if err != nil {
+		t.Fatalf("apply_overlay Click 1 failed: %v", err)
+	}
+
+	attAfter1, err := dynClient.Resource(AppArmorAttachmentGVR).Namespace("demo-app").Get(ctx, "redis-api-redis", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting AppArmorAttachment: %v", err)
+	}
+	newProfType, _, _ := unstructured.NestedString(attAfter1.Object, "spec", "localhostProfile")
+	if newProfType == initComplainCR+".process" || !strings.HasSuffix(newProfType, "-c.process") {
+		t.Fatalf("expected new SELinux profile hash after allowing subtracted egress 6379/TCP, got %q (initial=%q)", newProfType, initComplainCR+".process")
+	}
+	newCRName := strings.TrimSuffix(newProfType, ".process")
+	newSelObj, err := dynClient.Resource(SELinuxProfileGVR).Get(ctx, newCRName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting staged SelinuxProfile %s: %v", newCRName, err)
+	}
+	tcpPerms, _, _ := unstructured.NestedStringSlice(newSelObj.Object, "spec", "allow", "unreserved_port_t", "tcp_socket")
+	if len(tcpPerms) != 2 || tcpPerms[0] != "name_bind" || tcpPerms[1] != "name_connect" {
+		t.Fatalf("SelinuxProfile unreserved_port_t tcp_socket = %v, want [name_bind name_connect]", tcpPerms)
+	}
+
+	// Simulate spod installing the new CIL and reconcile -> Deployment rolls to new SELinux type.
+	markAllSELinuxInstalled()
+	if _, err := ctrl.Step(ctx); err != nil {
+		t.Fatalf("Step after spod install: %v", err)
+	}
+	updatedDep, _ = k8sClient.AppsV1().Deployments("demo-app").Get(ctx, "redis-api", metav1.GetOptions{})
+	if !containerHasSELinuxType(updatedDep.Spec.Template.Spec.Containers[0], newProfType) {
+		t.Fatalf("Deployment SELinux type = %+v, want %s", updatedDep.Spec.Template.Spec.Containers[0].SecurityContext, newProfType)
+	}
+
+	// 3. Click 2: Incremental delta adding capability bpf preserves Click 1's egress 6379/TCP.
+	overlayClick2 := strings.Join([]string{
+		"apiVersion: profiles.sbob/v1beta1",
+		"kind: RuntimeProfile",
+		"spec:",
+		"  capabilities: [bpf]",
+	}, "\n")
+	_, err = client.Export(authCtx, buildOrderExportReq(map[string]string{
+		"op":            "apply_overlay",
+		"namespace":     "demo-app",
+		"workload_kind": "Deployment",
+		"workload_name": "redis-api",
+		"container":     "redis",
+		"overlay_yaml":  overlayClick2,
+	}), grpc.UseCompressor(gzip.Name))
+	if err != nil {
+		t.Fatalf("apply_overlay Click 2 failed: %v", err)
+	}
+	attAfter2, _ := dynClient.Resource(AppArmorAttachmentGVR).Namespace("demo-app").Get(ctx, "redis-api-redis", metav1.GetOptions{})
+	profType2, _, _ := unstructured.NestedString(attAfter2.Object, "spec", "localhostProfile")
+	selObj2, err := dynClient.Resource(SELinuxProfileGVR).Get(ctx, strings.TrimSuffix(profType2, ".process"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting staged SelinuxProfile 2: %v", err)
+	}
+	tcpPerms2, _, _ := unstructured.NestedStringSlice(selObj2.Object, "spec", "allow", "unreserved_port_t", "tcp_socket")
+	cap2Perms, _, _ := unstructured.NestedStringSlice(selObj2.Object, "spec", "allow", "@self", "capability2")
+	if len(tcpPerms2) != 2 || len(cap2Perms) != 1 || cap2Perms[0] != "bpf" {
+		t.Fatalf("expected both [name_bind name_connect] and capability2=[bpf], got ports=%v cap2=%v", tcpPerms2, cap2Perms)
+	}
+}
