@@ -747,3 +747,196 @@ func TestExecuteOrderRetriesOnOptimisticConcurrencyConflict(t *testing.T) {
 		t.Fatalf("expected 1 injected attachment update conflict, got %d", updateConflicts)
 	}
 }
+
+func TestExecuteOrder_LSMOnlyOverrideDoesNotTouchSBoBAndDeduplicatesOverlay(t *testing.T) {
+	ctx := context.Background()
+	imgDigest := "sha256:11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "redis-api", Namespace: "demo-app"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{
+						"app":        "redis-api",
+						BindingLabel: "redis-api-redis",
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "redis",
+						Image: "redis:7.2@" + imgDigest,
+					}},
+				},
+			},
+		},
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Status: corev1.NodeStatus{
+			NodeInfo:   corev1.NodeSystemInfo{OSImage: "Ubuntu 24.04 LTS"},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	rpObj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "profiles.sbob/v1beta1",
+			"kind":       "RuntimeProfile",
+			"metadata": map[string]any{
+				"name":      "redis-api-redis",
+				"namespace": "demo-app",
+				"annotations": map[string]any{
+					conventions.AnnotationManagedBy: conventions.ValueManagedByUser,
+				},
+			},
+			"spec": map[string]any{
+				"execs": []any{map[string]any{"path": "/usr/local/bin/redis-server"}},
+				"opens": []any{map[string]any{"path": "/proc/?*/stat", "flags": []any{"O_RDONLY"}}},
+			},
+		},
+	}
+
+	k8sClient := fake.NewSimpleClientset(dep, node)
+	dynClient := newFakeDynamic(rpObj)
+	ctrl := NewController(k8sClient, dynClient, config.SPOControllerConfig{
+		Enabled:           true,
+		ReconcileInterval: time.Minute,
+		GCGracePeriod:     10 * time.Minute,
+		SPOVersion:        "v1.1.3",
+	}, nil)
+
+	if _, err := ctrl.Step(ctx); err != nil {
+		t.Fatalf("initial Step: %v", err)
+	}
+
+	markAllInstalled := func() string {
+		aaList, err := dynClient.Resource(AppArmorProfileGVR).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("listing AppArmorProfiles: %v", err)
+		}
+		latestComplain := ""
+		for i := range aaList.Items {
+			item := &aaList.Items[i]
+			item.Object["status"] = map[string]any{
+				"status": "Installed",
+				"conditions": []any{map[string]any{
+					"type":   "Ready",
+					"status": "True",
+					"reason": "Available",
+				}},
+			}
+			_, _ = dynClient.Resource(AppArmorProfileGVR).Update(ctx, item, metav1.UpdateOptions{})
+			if strings.HasSuffix(item.GetName(), "-c") {
+				latestComplain = item.GetName()
+			}
+		}
+		return latestComplain
+	}
+
+	origComplain := markAllInstalled()
+	if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+		Op:               "switch_mode",
+		Namespace:        "demo-app",
+		WorkloadKind:     "Deployment",
+		WorkloadName:     "redis-api",
+		Container:        "redis",
+		Mode:             "Complain",
+		LocalhostProfile: origComplain,
+	}); err != nil {
+		t.Fatalf("switch_mode Complain: %v", err)
+	}
+
+	// 1. Apply AppArmor-only override (+allow /data/temp-*.rdb rw, -deny /proc/?*/stat) without touching RuntimeProfile.
+	overrideJSON := `{"engine":"apparmor","allowFiles":[{"path":"/data/temp-*.rdb","mode":"rw"}],"denyFiles":["/proc/?*/stat"]}`
+	if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+		Op:           "apply_lsm_override",
+		Engine:       "apparmor",
+		Namespace:    "demo-app",
+		WorkloadKind: "Deployment",
+		WorkloadName: "redis-api",
+		Container:    "redis",
+		OverlayYAML:  overrideJSON,
+	}); err != nil {
+		t.Fatalf("apply_lsm_override failed: %v", err)
+	}
+
+	// Verify NO overlay RuntimeProfile was created and base RuntimeProfile is untouched.
+	rpList, err := dynClient.Resource(RuntimeProfileGVR).Namespace("demo-app").List(ctx, metav1.ListOptions{})
+	if err != nil || len(rpList.Items) != 1 || rpList.Items[0].GetName() != "redis-api-redis" {
+		t.Fatalf("expected only original RuntimeProfile redis-api-redis untouched, got %d items (err=%v)", len(rpList.Items), err)
+	}
+
+	// Verify new AppArmorProfile has /data/temp-?*.rdb in readWritePaths and lsm_override annotations.
+	attObj, err := dynClient.Resource(AppArmorAttachmentGVR).Namespace("demo-app").Get(ctx, "redis-api-redis", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting AppArmorAttachment: %v", err)
+	}
+	newProf, _, _ := unstructured.NestedString(attObj.Object, "spec", "localhostProfile")
+	if newProf == "" || newProf == origComplain {
+		t.Fatalf("expected attachment to roll forward from %q, got %q", origComplain, newProf)
+	}
+	aaCR, err := dynClient.Resource(AppArmorProfileGVR).Get(ctx, newProf, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting overridden AppArmorProfile %s: %v", newProf, err)
+	}
+	rwPaths, _, _ := unstructured.NestedStringSlice(aaCR.Object, "spec", "abstract", "filesystem", "readWritePaths")
+	if len(rwPaths) != 1 || rwPaths[0] != "/data/temp-?*.rdb" {
+		t.Fatalf("expected readWritePaths [/data/temp-?*.rdb], got %v", rwPaths)
+	}
+	overlapJSON := aaCR.GetAnnotations()[annEnforceOverlapWarnings]
+	if !strings.Contains(overlapJSON, `"lsm_override":"allow"`) || !strings.Contains(overlapJSON, `"lsm_override":"deny"`) {
+		t.Fatalf("expected lsm_override allow & deny markers in overlap JSON, got: %s", overlapJSON)
+	}
+
+	// Switching LSM Off must preserve AppArmorAttachment (with mode=Off) when an LSM override exists.
+	if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+		Op:           "switch_mode",
+		Namespace:    "demo-app",
+		WorkloadKind: "Deployment",
+		WorkloadName: "redis-api",
+		Container:    "redis",
+		Mode:         "Off",
+	}); err != nil {
+		t.Fatalf("switch_mode Off with LSM override: %v", err)
+	}
+	offAtt, err := dynClient.Resource(AppArmorAttachmentGVR).Namespace("demo-app").Get(ctx, "redis-api-redis", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected AppArmorAttachment preserved with mode=Off when override exists: %v", err)
+	}
+	if gotMode, _, _ := unstructured.NestedString(offAtt.Object, "spec", "mode"); gotMode != "Off" {
+		t.Fatalf("expected preserved attachment mode=Off, got %q", gotMode)
+	}
+
+	// 2. Apply SBoB overlay twice with same path -> must deduplicate opens in RuntimeProfile.
+	sbobYAML := strings.Join([]string{
+		"apiVersion: profiles.sbob/v1beta1",
+		"kind: RuntimeProfile",
+		"metadata:",
+		"  name: redis-api-redis-sbob-overlay",
+		"  namespace: demo-app",
+		"spec:",
+		"  opens:",
+		"    - path: /data/dump.rdb",
+		"      flags: [O_WRONLY]",
+	}, "\n")
+	for i := 0; i < 2; i++ {
+		if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+			Op:           "update_sbob",
+			Namespace:    "demo-app",
+			WorkloadKind: "Deployment",
+			WorkloadName: "redis-api",
+			Container:    "redis",
+			OverlayYAML:  sbobYAML,
+		}); err != nil {
+			t.Fatalf("update_sbob #%d failed: %v", i+1, err)
+		}
+	}
+	sbobOv, err := dynClient.Resource(RuntimeProfileGVR).Namespace("demo-app").Get(ctx, "redis-api-redis-sbob-overlay", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting redis-api-redis-sbob-overlay: %v", err)
+	}
+	opensSlice, _, _ := unstructured.NestedSlice(sbobOv.Object, "spec", "opens")
+	if len(opensSlice) != 1 {
+		t.Fatalf("expected deduplicated opens len=1 after repeated apply, got %d: %+v", len(opensSlice), opensSlice)
+	}
+}

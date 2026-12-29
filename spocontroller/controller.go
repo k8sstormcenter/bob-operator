@@ -29,9 +29,11 @@ import (
 )
 
 const (
-	DefaultReconcileInterval = 15 * time.Second
-	DefaultGCGracePeriod     = 10 * time.Minute
-	BindingLabel             = conventions.LabelUserDefinedProfile
+	DefaultReconcileInterval   = 15 * time.Second
+	DefaultGCGracePeriod       = 10 * time.Minute
+	BindingLabel               = conventions.LabelUserDefinedProfile
+	AnnotationAppArmorOverride = "sbob.k8sstormcenter.io/apparmor-override"
+	AnnotationSELinuxOverride  = "sbob.k8sstormcenter.io/selinux-override"
 )
 
 var (
@@ -791,17 +793,23 @@ func (c *Controller) resolveContainerProfile(ctx context.Context, wl boundWorklo
 		base = mergeRuntimeFragments(frags, profName, wl.ns)
 	}
 
-	uiOverlayName := wl.name + "-" + ctName + "-lsm-overlay"
+	uiOverlayNames := []string{
+		wl.name + "-" + ctName + "-lsm-overlay",
+		wl.name + "-" + ctName + "-sbob-overlay",
+	}
 	var subtractOverlay *sbob.RuntimeProfile
-	if ov, ok := byName[uiOverlayName]; ok && isUserAuthored(ov) {
+	for _, ovName := range uiOverlayNames {
+		ov, ok := byName[ovName]
+		if !ok || !isUserAuthored(ov) {
+			continue
+		}
 		hydratedOv, err := c.hydrateRuntimeProfile(ctx, wl.ns, ov, rpCache)
 		if err != nil {
 			return nil, nil, "", err
 		}
 		baseClean := stripOverlayAllowedFromSubtract(base, hydratedOv)
-		merged := mergeRuntimeFragments([]*sbob.RuntimeProfile{baseClean, hydratedOv}, sourceName, wl.ns)
-		base = merged
-		subtractOverlay = hydratedOv
+		base = mergeRuntimeFragments([]*sbob.RuntimeProfile{baseClean, hydratedOv}, sourceName, wl.ns)
+		subtractOverlay = mergeOverlayDelta(subtractOverlay, hydratedOv)
 	}
 	return base, subtractOverlay, sourceName, nil
 }
@@ -1036,7 +1044,142 @@ func mergeRuntimeFragments(frags []*sbob.RuntimeProfile, name, ns string) *sbob.
 	if hasSub {
 		out.Spec.Subtract = &sub
 	}
+	deduplicateRuntimeProfileSpec(out)
 	return out
+}
+
+func deduplicateRuntimeProfileSpec(rp *sbob.RuntimeProfile) {
+	if rp == nil {
+		return
+	}
+	if len(rp.Spec.Execs) > 1 {
+		seenExec := map[string]bool{}
+		kept := rp.Spec.Execs[:0]
+		for _, e := range rp.Spec.Execs {
+			if len(e.Args) == 0 && e.ArgsRegex == "" {
+				if seenExec[e.Path] {
+					continue
+				}
+				seenExec[e.Path] = true
+			}
+			kept = append(kept, e)
+		}
+		rp.Spec.Execs = kept
+	}
+	if len(rp.Spec.Opens) > 1 {
+		type openAcc struct {
+			idx   int
+			read  bool
+			write bool
+			mmap  bool
+			dir   bool
+		}
+		byPath := map[string]*openAcc{}
+		var kept []sbob.OpenCall
+		for _, o := range rp.Spec.Opens {
+			if len(o.Processes) > 0 {
+				kept = append(kept, o)
+				continue
+			}
+			acc := byPath[o.Path]
+			if acc == nil {
+				acc = &openAcc{idx: len(kept)}
+				byPath[o.Path] = acc
+				kept = append(kept, sbob.OpenCall{Path: o.Path})
+			}
+			for _, fl := range o.Flags {
+				switch {
+				case writeFlags[fl]:
+					acc.write = true
+				case fl == "MAPPED":
+					acc.mmap = true
+				case fl == "O_DIRECTORY":
+					acc.dir = true
+				}
+				if fl == "O_RDONLY" || fl == "O_RDWR" || fl == "read" {
+					acc.read = true
+				}
+			}
+			if !acc.write && !acc.mmap && !acc.dir {
+				acc.read = true
+			}
+		}
+		for p, acc := range byPath {
+			var flags []string
+			if acc.read && acc.write {
+				flags = append(flags, "O_RDWR")
+			} else if acc.write {
+				flags = append(flags, "O_WRONLY")
+			} else if acc.read {
+				flags = append(flags, "O_RDONLY")
+			}
+			if acc.mmap {
+				flags = append(flags, "MAPPED")
+			}
+			if acc.dir {
+				flags = append(flags, "O_DIRECTORY")
+			}
+			kept[acc.idx] = sbob.OpenCall{Path: p, Flags: flags}
+		}
+		rp.Spec.Opens = kept
+	}
+	if len(rp.Spec.Capabilities) > 1 {
+		seenCap := map[string]bool{}
+		kept := rp.Spec.Capabilities[:0]
+		for _, c := range rp.Spec.Capabilities {
+			n := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c)), "cap_")
+			if n == "" || seenCap[n] {
+				continue
+			}
+			seenCap[n] = true
+			kept = append(kept, c)
+		}
+		rp.Spec.Capabilities = kept
+	}
+	if rp.Spec.Subtract != nil {
+		sub := rp.Spec.Subtract
+		if len(sub.Execs) > 1 {
+			seen := map[string]bool{}
+			kept := sub.Execs[:0]
+			for _, e := range sub.Execs {
+				if len(e.Args) == 0 && e.ArgsRegex == "" {
+					if seen[e.Path] {
+						continue
+					}
+					seen[e.Path] = true
+				}
+				kept = append(kept, e)
+			}
+			sub.Execs = kept
+		}
+		if len(sub.Opens) > 1 {
+			seen := map[string]bool{}
+			kept := sub.Opens[:0]
+			for _, o := range sub.Opens {
+				if len(o.Processes) == 0 {
+					if seen[o.Path] {
+						continue
+					}
+					seen[o.Path] = true
+				}
+				kept = append(kept, o)
+			}
+			sub.Opens = kept
+		}
+		if len(sub.Capabilities) > 1 {
+			seen := map[string]bool{}
+			kept := sub.Capabilities[:0]
+			for _, c := range sub.Capabilities {
+				n := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c)), "cap_")
+				if n == "" || seen[n] {
+					continue
+				}
+				seen[n] = true
+				kept = append(kept, c)
+			}
+			sub.Capabilities = kept
+		}
+	}
 }
 
 func fragmentRank(cls string) int {
@@ -1245,6 +1388,41 @@ func parseOverlayPortSpec(raw string) (Port, string, bool) {
 	return Port{}, "", false
 }
 
+func parseAttachmentLSMOverrides(attObj *unstructured.Unstructured) (*LSMOverrideSpec, *LSMOverrideSpec) {
+	if attObj == nil {
+		return nil, nil
+	}
+	ann := attObj.GetAnnotations()
+	if len(ann) == 0 {
+		return nil, nil
+	}
+	var aaOv, selOv *LSMOverrideSpec
+	if raw := strings.TrimSpace(ann[AnnotationAppArmorOverride]); raw != "" {
+		var parsed LSMOverrideSpec
+		if json.Unmarshal([]byte(raw), &parsed) == nil && !IsEmptyLSMOverride(&parsed) {
+			aaOv = &parsed
+		}
+	}
+	if raw := strings.TrimSpace(ann[AnnotationSELinuxOverride]); raw != "" {
+		var parsed LSMOverrideSpec
+		if json.Unmarshal([]byte(raw), &parsed) == nil && !IsEmptyLSMOverride(&parsed) {
+			selOv = &parsed
+		}
+	}
+	return aaOv, selOv
+}
+
+func (c *Controller) getAttachmentLSMOverrides(ctx context.Context, ns, wlName, ctName string) (*LSMOverrideSpec, *LSMOverrideSpec) {
+	if c == nil || c.dyn == nil {
+		return nil, nil
+	}
+	attObj, err := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns).Get(ctx, wlName+"-"+ctName, metav1.GetOptions{})
+	if err != nil || attObj == nil {
+		return nil, nil
+	}
+	return parseAttachmentLSMOverrides(attObj)
+}
+
 func (c *Controller) stageContainer(
 	ctx context.Context,
 	wl boundWorkload,
@@ -1258,38 +1436,58 @@ func (c *Controller) stageContainer(
 	if err != nil {
 		return ProfileIdentity{}, err
 	}
-	m := FromProfile(rp, subOverlay)
-	specHex, err := ComputeSpecSHA256(m)
-	if err != nil {
-		return ProfileIdentity{}, err
-	}
-	id, err := BuildProfileIdentity(WorkloadTarget{
+	mBase := FromProfile(rp, subOverlay)
+	aaOv, selOv := c.getAttachmentLSMOverrides(ctx, wl.ns, wl.name, ct.Name)
+	mAA := ApplyLSMOverride(mBase, aaOv)
+	mSel := ApplyLSMOverride(mBase, selOv)
+
+	target := WorkloadTarget{
 		Namespace: wl.ns,
 		Kind:      wl.kind,
 		Workload:  wl.name,
 		Container: ct.Name,
-	}, specHex, wl.ns+"/"+sourceName, c.cfg.SPOVersion)
+	}
+	specHexAA, err := ComputeSpecSHA256(mAA)
+	if err != nil {
+		return ProfileIdentity{}, err
+	}
+	idAA, err := BuildProfileIdentity(target, specHexAA, wl.ns+"/"+sourceName, c.cfg.SPOVersion)
+	if err != nil {
+		return ProfileIdentity{}, err
+	}
+	specHexSel, err := ComputeSpecSHA256(mSel)
+	if err != nil {
+		return ProfileIdentity{}, err
+	}
+	idSel, err := BuildProfileIdentity(target, specHexSel, wl.ns+"/"+sourceName, c.cfg.SPOVersion)
 	if err != nil {
 		return ProfileIdentity{}, err
 	}
 
 	if hasAA {
-		if err := c.ensureAppArmorCR(ctx, m, id, id.ComplainName, true); err != nil {
+		if err := c.ensureAppArmorCR(ctx, mAA, idAA, idAA.ComplainName, true); err != nil {
 			return ProfileIdentity{}, err
 		}
-		if err := c.ensureAppArmorCR(ctx, m, id, id.EnforceName, false); err != nil {
+		if err := c.ensureAppArmorCR(ctx, mAA, idAA, idAA.EnforceName, false); err != nil {
 			return ProfileIdentity{}, err
 		}
 	}
 	if hasSel {
-		if err := c.ensureSELinuxCR(ctx, m, id, id.SELinuxComplainName, true); err != nil {
+		if err := c.ensureSELinuxCR(ctx, mSel, idSel, idSel.SELinuxComplainName, true); err != nil {
 			return ProfileIdentity{}, err
 		}
-		if err := c.ensureSELinuxCR(ctx, m, id, id.SELinuxEnforceName, false); err != nil {
+		if err := c.ensureSELinuxCR(ctx, mSel, idSel, idSel.SELinuxEnforceName, false); err != nil {
 			return ProfileIdentity{}, err
 		}
 	}
-	return id, nil
+	outID := idAA
+	outID.SELinuxComplainName = idSel.SELinuxComplainName
+	outID.SELinuxEnforceName = idSel.SELinuxEnforceName
+	outID.SELinuxComplainBlock = idSel.SELinuxComplainBlock
+	outID.SELinuxEnforceBlock = idSel.SELinuxEnforceBlock
+	outID.SELinuxComplainType = idSel.SELinuxComplainType
+	outID.SELinuxEnforceType = idSel.SELinuxEnforceType
+	return outID, nil
 }
 
 func (c *Controller) ensureAppArmorCR(ctx context.Context, m *Model, id ProfileIdentity, name string, complain bool) error {
@@ -1700,7 +1898,15 @@ func (c *Controller) applyValidatedAttachment(
 	if err != nil {
 		return blockedWithCurrent(*targetCtr, obj, ns, attName, err.Error()), nil
 	}
-	m := FromProfile(rp, subOverlay)
+	mBase := FromProfile(rp, subOverlay)
+	aaOv, selOv := parseAttachmentLSMOverrides(obj)
+	isSELinuxTarget := strings.HasSuffix(spec.LocalhostProfile, ".process")
+	m := mBase
+	if isSELinuxTarget {
+		m = ApplyLSMOverride(mBase, selOv)
+	} else {
+		m = ApplyLSMOverride(mBase, aaOv)
+	}
 	specHex, err := ComputeSpecSHA256(m)
 	if err != nil {
 		return blockedWithCurrent(*targetCtr, obj, ns, attName, err.Error()), nil
@@ -1730,7 +1936,6 @@ func (c *Controller) applyValidatedAttachment(
 		}
 	}
 
-	isSELinuxTarget := strings.HasSuffix(spec.LocalhostProfile, ".process")
 	if isSELinuxTarget {
 		if !hasSel {
 			return blockedWithCurrent(*targetCtr, obj, ns, attName, "SelinuxProfile CRD is not available on this cluster"), nil

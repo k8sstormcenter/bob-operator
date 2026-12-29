@@ -39,6 +39,7 @@ const (
 
 type LSMOrder struct {
 	Op                   string
+	Engine               string
 	Namespace            string
 	WorkloadKind         string
 	WorkloadName         string
@@ -251,6 +252,7 @@ func extractOrdersFromRequest(req *colmetricspb.ExportMetricsServiceRequest) []L
 					}
 					out = append(out, LSMOrder{
 						Op:                   strings.TrimSpace(attrs["op"]),
+						Engine:               strings.ToLower(strings.TrimSpace(attrs["engine"])),
 						Namespace:            strings.TrimSpace(attrs["namespace"]),
 						WorkloadKind:         strings.TrimSpace(attrs["workload_kind"]),
 						WorkloadName:         strings.TrimSpace(attrs["workload_name"]),
@@ -340,8 +342,10 @@ func (c *Controller) ExecuteOrder(ctx context.Context, ord LSMOrder) error {
 	switch strings.ToLower(strings.TrimSpace(ord.Op)) {
 	case "switch_mode":
 		return c.executeSwitchModeOrder(ctx, ns, ord)
-	case "apply_overlay":
+	case "apply_overlay", "update_sbob":
 		return c.executeApplyOverlayOrder(ctx, ns, ord)
+	case "apply_lsm_override":
+		return c.executeApplyLSMOverrideOrder(ctx, ns, ord)
 	default:
 		return status.Errorf(codes.InvalidArgument, "unsupported LSM order op %q", ord.Op)
 	}
@@ -406,7 +410,23 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 				return status.Errorf(codes.Internal, "detaching LSM from %s/%s/%s: %v", ns, canonKind, wlName, pErr)
 			}
 		}
-		if dErr := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns).Delete(ctx, attName, metav1.DeleteOptions{}); dErr != nil && !apierrors.IsNotFound(dErr) {
+		attClient := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns)
+		existingAtt, aErr := attClient.Get(ctx, attName, metav1.GetOptions{})
+		aaOv, selOv := parseAttachmentLSMOverrides(existingAtt)
+		if aErr == nil && existingAtt != nil && (aaOv != nil || selOv != nil) {
+			cp := existingAtt.DeepCopy()
+			cp.Object["spec"] = map[string]any{
+				"workloadRef": map[string]any{
+					"kind": displayKind,
+					"name": wlName,
+				},
+				"container": ctr,
+				"mode":      "Off",
+			}
+			if _, uErr := attClient.Update(ctx, cp, metav1.UpdateOptions{}); uErr != nil && !apierrors.IsNotFound(uErr) {
+				return status.Errorf(codes.Internal, "updating AppArmorAttachment %s/%s to Off: %v", ns, attName, uErr)
+			}
+		} else if dErr := attClient.Delete(ctx, attName, metav1.DeleteOptions{}); dErr != nil && !apierrors.IsNotFound(dErr) {
 			return status.Errorf(codes.Internal, "deleting AppArmorAttachment %s/%s: %v", ns, attName, dErr)
 		}
 		c.NotifyFollowup()
@@ -572,16 +592,20 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 			return dErr
 		}
 	}
-	overlayName := wlName + "-" + ctr + "-lsm-overlay"
+	legacyOverlayName := wlName + "-" + ctr + "-lsm-overlay"
+	sbobOverlayName := wlName + "-" + ctr + "-sbob-overlay"
+	overlayName := legacyOverlayName
 	rpClient := c.dyn.Resource(RuntimeProfileGVR).Namespace(ns)
 
 	trimmedYAML := strings.TrimSpace(ord.OverlayYAML)
 	if trimmedYAML == "" {
-		if dErr := rpClient.Delete(ctx, overlayName, metav1.DeleteOptions{}); dErr != nil && !apierrors.IsNotFound(dErr) {
-			return status.Errorf(codes.Internal, "deleting overlay RuntimeProfile %s/%s: %v", ns, overlayName, dErr)
+		for _, n := range []string{legacyOverlayName, sbobOverlayName} {
+			if dErr := rpClient.Delete(ctx, n, metav1.DeleteOptions{}); dErr != nil && !apierrors.IsNotFound(dErr) {
+				return status.Errorf(codes.Internal, "deleting overlay RuntimeProfile %s/%s: %v", ns, n, dErr)
+			}
 		}
 		if sErr := c.stageSingleWorkload(ctx, ns, ord.WorkloadKind, wlName, ctr); sErr != nil {
-			return status.Errorf(codes.Internal, "reconciling after overlay delete %s/%s: %v", ns, overlayName, sErr)
+			return status.Errorf(codes.Internal, "reconciling after overlay delete %s/%s: %v", ns, sbobOverlayName, sErr)
 		}
 		_ = c.rollForwardExistingAttachment(ctx, ns, wlName, ctr, "pixie-ui")
 		c.NotifyFollowup()
@@ -594,6 +618,11 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 	}
 	if parsed == nil {
 		return status.Error(codes.InvalidArgument, "empty overlay YAML object")
+	}
+	if metaMap, mOk := parsed["metadata"].(map[string]any); mOk {
+		if reqName, nOk := metaMap["name"].(string); nOk && strings.TrimSpace(reqName) == sbobOverlayName {
+			overlayName = sbobOverlayName
+		}
 	}
 	specObj, ok := parsed["spec"].(map[string]any)
 	if !ok {
@@ -709,6 +738,173 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 	return nil
 }
 
+func (c *Controller) executeApplyLSMOverrideOrder(ctx context.Context, ns string, ord LSMOrder) error {
+	wlName := strings.TrimSpace(ord.WorkloadName)
+	ctr := strings.TrimSpace(ord.Container)
+	if wlName == "" || ctr == "" {
+		return status.Error(codes.InvalidArgument, "workload_name and container are required")
+	}
+	rawKind := strings.TrimSpace(ord.WorkloadKind)
+	if rawKind == "" {
+		rawKind = "deployment"
+	}
+	canonKind, kErr := canonicalWorkloadKind(rawKind)
+	if kErr != nil {
+		return status.Error(codes.InvalidArgument, kErr.Error())
+	}
+	displayKind := "Deployment"
+	switch canonKind {
+	case "statefulset":
+		displayKind = "StatefulSet"
+	case "daemonset":
+		displayKind = "DaemonSet"
+	}
+	tpl, _, gErr := c.getWorkloadAccessor(ctx, ns, canonKind, wlName)
+	if gErr != nil {
+		return status.Errorf(codes.NotFound, "%v", gErr)
+	}
+	if strings.TrimSpace(ord.ExpectedImageDigest) != "" {
+		if dErr := c.verifyLiveWorkloadDigest(ctx, ns, canonKind, wlName, ctr, tpl, ord.ExpectedImageDigest); dErr != nil {
+			return dErr
+		}
+	}
+
+	engine := strings.ToLower(strings.TrimSpace(ord.Engine))
+	trimmedYAML := strings.TrimSpace(ord.OverlayYAML)
+	var deltaSpec LSMOverrideSpec
+	if trimmedYAML != "" {
+		var rawBytes []byte
+		if strings.HasPrefix(trimmedYAML, "{") {
+			rawBytes = []byte(trimmedYAML)
+		} else {
+			jBytes, yErr := yaml.YAMLToJSON([]byte(trimmedYAML))
+			if yErr != nil {
+				return status.Errorf(codes.InvalidArgument, "invalid LSM override payload: %v", yErr)
+			}
+			rawBytes = jBytes
+		}
+		if err := json.Unmarshal(rawBytes, &deltaSpec); err != nil {
+			return status.Errorf(codes.InvalidArgument, "invalid LSM override spec: %v", err)
+		}
+	}
+	if engine == "" {
+		engine = strings.ToLower(strings.TrimSpace(deltaSpec.Engine))
+	}
+	if engine != "apparmor" && engine != "selinux" {
+		return status.Errorf(codes.InvalidArgument, "engine must be 'apparmor' or 'selinux', got %q", engine)
+	}
+	deltaSpec.Engine = engine
+	annKey := AnnotationAppArmorOverride
+	if engine == "selinux" {
+		annKey = AnnotationSELinuxOverride
+	}
+
+	actor := ord.RequestedBy
+	if actor == "" {
+		actor = "pixie-ui"
+	}
+	attName := wlName + "-" + ctr
+	attClient := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns)
+
+	for attempt := 0; attempt < 4; attempt++ {
+		existing, err := attClient.Get(ctx, attName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			if trimmedYAML == "" || IsEmptyLSMOverride(&deltaSpec) {
+				break
+			}
+			encoded, mErr := json.Marshal(&deltaSpec)
+			if mErr != nil {
+				return status.Errorf(codes.Internal, "encoding LSM override: %v", mErr)
+			}
+			u := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": AppArmorAttachmentGVR.Group + "/" + AppArmorAttachmentGVR.Version,
+					"kind":       "AppArmorAttachment",
+					"metadata": map[string]any{
+						"name":      attName,
+						"namespace": ns,
+						"annotations": map[string]any{
+							AnnotationRequested: actor,
+							annKey:              string(encoded),
+						},
+					},
+					"spec": map[string]any{
+						"workloadRef": map[string]any{
+							"kind": displayKind,
+							"name": wlName,
+						},
+						"container": ctr,
+						"mode":      "Off",
+					},
+				},
+			}
+			_, cErr := attClient.Create(ctx, u, metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(cErr) && attempt < 3 {
+				continue
+			}
+			if cErr != nil {
+				return status.Errorf(codes.Internal, "creating AppArmorAttachment %s/%s for LSM override: %v", ns, attName, cErr)
+			}
+			break
+		}
+		if err != nil {
+			return status.Errorf(codes.Internal, "getting AppArmorAttachment %s/%s: %v", ns, attName, err)
+		}
+		cp := existing.DeepCopy()
+		ann := cp.GetAnnotations()
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		if trimmedYAML == "" {
+			delete(ann, annKey)
+		} else {
+			var prev *LSMOverrideSpec
+			if prevRaw := strings.TrimSpace(ann[annKey]); prevRaw != "" {
+				var p LSMOverrideSpec
+				if json.Unmarshal([]byte(prevRaw), &p) == nil {
+					prev = &p
+				}
+			}
+			merged := MergeLSMOverrideDelta(prev, &deltaSpec)
+			if IsEmptyLSMOverride(merged) {
+				delete(ann, annKey)
+			} else {
+				encoded, mErr := json.Marshal(merged)
+				if mErr != nil {
+					return status.Errorf(codes.Internal, "encoding merged LSM override: %v", mErr)
+				}
+				ann[annKey] = string(encoded)
+			}
+		}
+		ann[AnnotationRequested] = actor
+		cp.SetAnnotations(ann)
+		_, uErr := attClient.Update(ctx, cp, metav1.UpdateOptions{})
+		if apierrors.IsConflict(uErr) && attempt < 3 {
+			continue
+		}
+		if uErr != nil {
+			return status.Errorf(codes.Internal, "updating AppArmorAttachment %s/%s LSM override: %v", ns, attName, uErr)
+		}
+		break
+	}
+
+	if sErr := c.stageSingleWorkload(ctx, ns, canonKind, wlName, ctr); sErr != nil {
+		return status.Errorf(codes.Internal, "staging profiles with %s override on %s/%s: %v", engine, ns, wlName, sErr)
+	}
+	if rErr := c.rollForwardExistingAttachment(ctx, ns, wlName, ctr, actor); rErr != nil {
+		logger.L().Ctx(ctx).Warning("rolling forward existing attachment after LSM override",
+			helpers.String("namespace", ns),
+			helpers.String("workload", wlName),
+			helpers.Error(rErr))
+	}
+	c.NotifyFollowup()
+	logger.L().Info("executed LSM-only override order",
+		helpers.String("namespace", ns),
+		helpers.String("workload", wlName),
+		helpers.String("engine", engine))
+	return nil
+}
+
 func (c *Controller) rollForwardExistingAttachment(ctx context.Context, ns, wlName, ctr, actor string) error {
 	attName := wlName + "-" + ctr
 	attClient := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns)
@@ -763,7 +959,15 @@ func (c *Controller) rollForwardExistingAttachment(ctx context.Context, ns, wlNa
 	if err != nil {
 		return err
 	}
-	m := FromProfile(rp, subOv)
+	mBase := FromProfile(rp, subOv)
+	aaOv, selOv := parseAttachmentLSMOverrides(attObj)
+	isSel := strings.HasSuffix(spec.LocalhostProfile, ".process")
+	m := mBase
+	if isSel {
+		m = ApplyLSMOverride(mBase, selOv)
+	} else {
+		m = ApplyLSMOverride(mBase, aaOv)
+	}
 	specHex, err := ComputeSpecSHA256(m)
 	if err != nil {
 		return err
@@ -778,7 +982,6 @@ func (c *Controller) rollForwardExistingAttachment(ctx context.Context, ns, wlNa
 		return err
 	}
 
-	isSel := strings.HasSuffix(spec.LocalhostProfile, ".process")
 	newProf := id.ComplainName
 	if isSel {
 		newProf = id.SELinuxComplainType

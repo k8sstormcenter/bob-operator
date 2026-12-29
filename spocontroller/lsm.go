@@ -75,18 +75,47 @@ type Port struct {
 }
 
 type Model struct {
-	Source           string
-	Execs            []string
-	Files            []FileRule
-	Capabilities     []string
-	Listen           []Port
-	Connect          []Port
-	DenyExecs        []string
-	DenyFiles        []string
-	DenyCapabilities []string
-	DenyListen       []Port
-	DenyConnect      []Port
-	Notes            []string
+	Source               string
+	Execs                []string
+	Files                []FileRule
+	Capabilities         []string
+	Listen               []Port
+	Connect              []Port
+	DenyExecs            []string
+	DenyFiles            []string
+	DenyCapabilities     []string
+	DenyListen           []Port
+	DenyConnect          []Port
+	Notes                []string
+	OverrideAllowExecs   map[string]bool
+	OverrideAllowFiles   map[string]bool
+	OverrideAllowCaps    map[string]bool
+	OverrideAllowListen  map[Port]bool
+	OverrideAllowConnect map[Port]bool
+	OverrideDenyExecs    map[string]bool
+	OverrideDenyFiles    map[string]bool
+	OverrideDenyCaps     map[string]bool
+	OverrideDenyListen   map[Port]bool
+	OverrideDenyConnect  map[Port]bool
+}
+
+type LSMFileOverride struct {
+	Path string `json:"path"`
+	Mode string `json:"mode,omitempty"`
+}
+
+type LSMOverrideSpec struct {
+	Engine            string            `json:"engine,omitempty"`
+	AllowExecs        []string          `json:"allowExecs,omitempty"`
+	AllowFiles        []LSMFileOverride `json:"allowFiles,omitempty"`
+	AllowCapabilities []string          `json:"allowCapabilities,omitempty"`
+	AllowListenPorts  []Port            `json:"allowListenPorts,omitempty"`
+	AllowConnectPorts []Port            `json:"allowConnectPorts,omitempty"`
+	DenyExecs         []string          `json:"denyExecs,omitempty"`
+	DenyFiles         []string          `json:"denyFiles,omitempty"`
+	DenyCapabilities  []string          `json:"denyCapabilities,omitempty"`
+	DenyListenPorts   []Port            `json:"denyListenPorts,omitempty"`
+	DenyConnectPorts  []Port            `json:"denyConnectPorts,omitempty"`
 }
 
 type WorkloadTarget struct {
@@ -128,6 +157,7 @@ type lsmProfileLine struct {
 	ID              string `json:"id"`
 	Dimension       string `json:"dimension"`
 	InSBOB          bool   `json:"in_sbob"`
+	LSMOverride     string `json:"lsm_override,omitempty"`
 	SBOBSyntax      string `json:"sbob_syntax"`
 	AppArmorSyntax  string `json:"apparmor_syntax"`
 	SELinuxSyntax   string `json:"selinux_syntax"`
@@ -135,6 +165,436 @@ type lsmProfileLine struct {
 	SELinuxConvert  bool   `json:"selinux_convertible"`
 	AppArmorMapNote string `json:"apparmor_map_note"`
 	SELinuxMapNote  string `json:"selinux_map_note"`
+}
+
+func IsEmptyLSMOverride(ov *LSMOverrideSpec) bool {
+	if ov == nil {
+		return true
+	}
+	return len(ov.AllowExecs) == 0 &&
+		len(ov.AllowFiles) == 0 &&
+		len(ov.AllowCapabilities) == 0 &&
+		len(ov.AllowListenPorts) == 0 &&
+		len(ov.AllowConnectPorts) == 0 &&
+		len(ov.DenyExecs) == 0 &&
+		len(ov.DenyFiles) == 0 &&
+		len(ov.DenyCapabilities) == 0 &&
+		len(ov.DenyListenPorts) == 0 &&
+		len(ov.DenyConnectPorts) == 0
+}
+
+func MergeLSMOverrideDelta(prev, delta *LSMOverrideSpec) *LSMOverrideSpec {
+	if IsEmptyLSMOverride(prev) {
+		if delta == nil {
+			return nil
+		}
+		cp := *delta
+		return &cp
+	}
+	if IsEmptyLSMOverride(delta) {
+		cp := *prev
+		return &cp
+	}
+	allowExec := map[string]bool{}
+	denyExec := map[string]bool{}
+	for _, p := range prev.AllowExecs {
+		if p != "" {
+			allowExec[p] = true
+		}
+	}
+	for _, p := range prev.DenyExecs {
+		if p != "" {
+			denyExec[p] = true
+		}
+	}
+	for _, p := range delta.AllowExecs {
+		if p != "" {
+			allowExec[p] = true
+			delete(denyExec, p)
+		}
+	}
+	for _, p := range delta.DenyExecs {
+		if p != "" {
+			denyExec[p] = true
+			delete(allowExec, p)
+		}
+	}
+
+	allowFiles := map[string]string{}
+	denyFiles := map[string]bool{}
+	mergeMode := func(a, b string) string {
+		r := strings.Contains(a, "r") || strings.Contains(b, "r")
+		w := strings.Contains(a, "w") || strings.Contains(b, "w")
+		m := strings.Contains(a, "m") || strings.Contains(b, "m")
+		var sb strings.Builder
+		if m {
+			sb.WriteByte('m')
+		}
+		if r || (!w && m) {
+			sb.WriteByte('r')
+		}
+		if w {
+			sb.WriteByte('w')
+		}
+		if sb.Len() == 0 {
+			return "r"
+		}
+		return sb.String()
+	}
+	for _, f := range prev.AllowFiles {
+		if f.Path != "" {
+			allowFiles[f.Path] = mergeMode("", strings.ToLower(f.Mode))
+		}
+	}
+	for _, p := range prev.DenyFiles {
+		if p != "" {
+			denyFiles[p] = true
+		}
+	}
+	for _, f := range delta.AllowFiles {
+		if f.Path != "" {
+			allowFiles[f.Path] = mergeMode(allowFiles[f.Path], strings.ToLower(f.Mode))
+			delete(denyFiles, f.Path)
+		}
+	}
+	for _, p := range delta.DenyFiles {
+		if p != "" {
+			denyFiles[p] = true
+			delete(allowFiles, p)
+		}
+	}
+
+	allowCaps := map[string]bool{}
+	denyCaps := map[string]bool{}
+	normCap := func(c string) string {
+		return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c)), "cap_")
+	}
+	for _, c := range prev.AllowCapabilities {
+		if n := normCap(c); n != "" {
+			allowCaps[n] = true
+		}
+	}
+	for _, c := range prev.DenyCapabilities {
+		if n := normCap(c); n != "" {
+			denyCaps[n] = true
+		}
+	}
+	for _, c := range delta.AllowCapabilities {
+		if n := normCap(c); n != "" {
+			allowCaps[n] = true
+			delete(denyCaps, n)
+		}
+	}
+	for _, c := range delta.DenyCapabilities {
+		if n := normCap(c); n != "" {
+			denyCaps[n] = true
+			delete(allowCaps, n)
+		}
+	}
+
+	normPort := func(p Port) Port {
+		pr := strings.ToLower(strings.TrimSpace(p.Protocol))
+		if pr == "" {
+			pr = "tcp"
+		}
+		return Port{Protocol: pr, Number: p.Number}
+	}
+	allowListen := map[Port]bool{}
+	denyListen := map[Port]bool{}
+	for _, p := range prev.AllowListenPorts {
+		if p.Number > 0 {
+			allowListen[normPort(p)] = true
+		}
+	}
+	for _, p := range prev.DenyListenPorts {
+		if p.Number > 0 {
+			denyListen[normPort(p)] = true
+		}
+	}
+	for _, p := range delta.AllowListenPorts {
+		if p.Number > 0 {
+			np := normPort(p)
+			allowListen[np] = true
+			delete(denyListen, np)
+		}
+	}
+	for _, p := range delta.DenyListenPorts {
+		if p.Number > 0 {
+			np := normPort(p)
+			denyListen[np] = true
+			delete(allowListen, np)
+		}
+	}
+
+	allowConnect := map[Port]bool{}
+	denyConnect := map[Port]bool{}
+	for _, p := range prev.AllowConnectPorts {
+		if p.Number > 0 {
+			allowConnect[normPort(p)] = true
+		}
+	}
+	for _, p := range prev.DenyConnectPorts {
+		if p.Number > 0 {
+			denyConnect[normPort(p)] = true
+		}
+	}
+	for _, p := range delta.AllowConnectPorts {
+		if p.Number > 0 {
+			np := normPort(p)
+			allowConnect[np] = true
+			delete(denyConnect, np)
+		}
+	}
+	for _, p := range delta.DenyConnectPorts {
+		if p.Number > 0 {
+			np := normPort(p)
+			denyConnect[np] = true
+			delete(allowConnect, np)
+		}
+	}
+
+	var outFiles []LSMFileOverride
+	for _, p := range sortedKeys(allowFiles) {
+		outFiles = append(outFiles, LSMFileOverride{Path: p, Mode: allowFiles[p]})
+	}
+	eng := delta.Engine
+	if eng == "" {
+		eng = prev.Engine
+	}
+	return &LSMOverrideSpec{
+		Engine:            eng,
+		AllowExecs:        sortedKeys(allowExec),
+		AllowFiles:        outFiles,
+		AllowCapabilities: sortedKeys(allowCaps),
+		AllowListenPorts:  sortedPortKeys(allowListen),
+		AllowConnectPorts: sortedPortKeys(allowConnect),
+		DenyExecs:         sortedKeys(denyExec),
+		DenyFiles:         sortedKeys(denyFiles),
+		DenyCapabilities:  sortedKeys(denyCaps),
+		DenyListenPorts:   sortedPortKeys(denyListen),
+		DenyConnectPorts:  sortedPortKeys(denyConnect),
+	}
+}
+
+func ApplyLSMOverride(base *Model, ov *LSMOverrideSpec) *Model {
+	if base == nil || IsEmptyLSMOverride(ov) {
+		return base
+	}
+	m := &Model{
+		Source:               base.Source,
+		Notes:                slices.Clone(base.Notes),
+		OverrideAllowExecs:   map[string]bool{},
+		OverrideAllowFiles:   map[string]bool{},
+		OverrideAllowCaps:    map[string]bool{},
+		OverrideAllowListen:  map[Port]bool{},
+		OverrideAllowConnect: map[Port]bool{},
+		OverrideDenyExecs:    map[string]bool{},
+		OverrideDenyFiles:    map[string]bool{},
+		OverrideDenyCaps:     map[string]bool{},
+		OverrideDenyListen:   map[Port]bool{},
+		OverrideDenyConnect:  map[Port]bool{},
+	}
+
+	baseExecSet := map[string]bool{}
+	execSet := map[string]bool{}
+	for _, p := range base.Execs {
+		baseExecSet[p] = true
+		execSet[p] = true
+	}
+	denyExecSet := map[string]bool{}
+	for _, p := range base.DenyExecs {
+		denyExecSet[p] = true
+	}
+	for _, p := range ov.DenyExecs {
+		p = strings.TrimSpace(p)
+		if strings.HasPrefix(p, "/") {
+			delete(execSet, p)
+			denyExecSet[p] = true
+			if baseExecSet[p] {
+				m.OverrideDenyExecs[p] = true
+			}
+		}
+	}
+	for _, p := range ov.AllowExecs {
+		p = strings.TrimSpace(p)
+		if strings.HasPrefix(p, "/") {
+			execSet[p] = true
+			delete(denyExecSet, p)
+			if !baseExecSet[p] {
+				m.OverrideAllowExecs[p] = true
+			}
+		}
+	}
+	m.Execs = sortedKeys(execSet)
+	m.DenyExecs = sortedKeys(denyExecSet)
+
+	baseFileMap := map[string]FileRule{}
+	fileMap := map[string]*FileRule{}
+	for _, f := range base.Files {
+		baseFileMap[f.Path] = f
+		cp := f
+		fileMap[f.Path] = &cp
+	}
+	denyFileSet := map[string]bool{}
+	for _, p := range base.DenyFiles {
+		denyFileSet[p] = true
+	}
+	for _, p := range ov.DenyFiles {
+		p = strings.TrimSpace(p)
+		if strings.HasPrefix(p, "/") {
+			delete(fileMap, p)
+			denyFileSet[p] = true
+			if _, had := baseFileMap[p]; had {
+				m.OverrideDenyFiles[p] = true
+			}
+		}
+	}
+	for _, af := range ov.AllowFiles {
+		p := strings.TrimSpace(af.Path)
+		if !strings.HasPrefix(p, "/") {
+			continue
+		}
+		mode := strings.ToLower(strings.TrimSpace(af.Mode))
+		r := fileMap[p]
+		_, hadBase := baseFileMap[p]
+		if r == nil {
+			r = &FileRule{Path: p}
+			fileMap[p] = r
+		}
+		if strings.Contains(mode, "m") {
+			r.Map = true
+			r.Read = true
+		}
+		if strings.Contains(mode, "w") {
+			r.Write = true
+		}
+		if strings.Contains(mode, "r") || (!r.Write && !r.Map) {
+			r.Read = true
+		}
+		if strings.HasSuffix(p, "/") {
+			r.Dir = true
+		}
+		delete(denyFileSet, p)
+		if !hadBase {
+			m.OverrideAllowFiles[p] = true
+			if gs, gErr := SPOGlob(p); gErr == nil {
+				for _, g := range gs {
+					m.OverrideAllowFiles[g] = true
+				}
+			}
+		}
+	}
+	for _, p := range sortedKeys(fileMap) {
+		m.Files = append(m.Files, *fileMap[p])
+	}
+	m.DenyFiles = sortedKeys(denyFileSet)
+
+	baseCapSet := map[string]bool{}
+	capSet := map[string]bool{}
+	for _, c := range base.Capabilities {
+		baseCapSet[c] = true
+		capSet[c] = true
+	}
+	denyCapSet := map[string]bool{}
+	for _, c := range base.DenyCapabilities {
+		denyCapSet[c] = true
+	}
+	for _, raw := range ov.DenyCapabilities {
+		c := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "cap_")
+		if c != "" {
+			delete(capSet, c)
+			denyCapSet[c] = true
+			if baseCapSet[c] {
+				m.OverrideDenyCaps[c] = true
+			}
+		}
+	}
+	for _, raw := range ov.AllowCapabilities {
+		c := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "cap_")
+		if c != "" {
+			capSet[c] = true
+			delete(denyCapSet, c)
+			if !baseCapSet[c] {
+				m.OverrideAllowCaps[c] = true
+			}
+		}
+	}
+	m.Capabilities = sortedKeys(capSet)
+	m.DenyCapabilities = sortedKeys(denyCapSet)
+
+	normPort := func(p Port) Port {
+		pr := strings.ToLower(strings.TrimSpace(p.Protocol))
+		if pr == "" {
+			pr = "tcp"
+		}
+		return Port{Protocol: pr, Number: p.Number}
+	}
+	baseListen := map[Port]bool{}
+	listenSet := map[Port]bool{}
+	for _, p := range base.Listen {
+		baseListen[p] = true
+		listenSet[p] = true
+	}
+	denyListen := map[Port]bool{}
+	for _, p := range base.DenyListen {
+		denyListen[p] = true
+	}
+	for _, raw := range ov.DenyListenPorts {
+		if raw.Number > 0 {
+			p := normPort(raw)
+			delete(listenSet, p)
+			denyListen[p] = true
+			if baseListen[p] {
+				m.OverrideDenyListen[p] = true
+			}
+		}
+	}
+	for _, raw := range ov.AllowListenPorts {
+		if raw.Number > 0 {
+			p := normPort(raw)
+			listenSet[p] = true
+			delete(denyListen, p)
+			if !baseListen[p] {
+				m.OverrideAllowListen[p] = true
+			}
+		}
+	}
+	m.Listen = sortedPortKeys(listenSet)
+	m.DenyListen = sortedPortKeys(denyListen)
+
+	baseConnect := map[Port]bool{}
+	connectSet := map[Port]bool{}
+	for _, p := range base.Connect {
+		baseConnect[p] = true
+		connectSet[p] = true
+	}
+	denyConnect := map[Port]bool{}
+	for _, p := range base.DenyConnect {
+		denyConnect[p] = true
+	}
+	for _, raw := range ov.DenyConnectPorts {
+		if raw.Number > 0 {
+			p := normPort(raw)
+			delete(connectSet, p)
+			denyConnect[p] = true
+			if baseConnect[p] {
+				m.OverrideDenyConnect[p] = true
+			}
+		}
+	}
+	for _, raw := range ov.AllowConnectPorts {
+		if raw.Number > 0 {
+			p := normPort(raw)
+			connectSet[p] = true
+			delete(denyConnect, p)
+			if !baseConnect[p] {
+				m.OverrideAllowConnect[p] = true
+			}
+		}
+	}
+	m.Connect = sortedPortKeys(connectSet)
+	m.DenyConnect = sortedPortKeys(denyConnect)
+	return m
 }
 
 func FromProfile(shadow, subtract *sbob.RuntimeProfile) *Model {
@@ -696,103 +1156,161 @@ func renderAppArmorDisplayGlob(sbobPath string) string {
 
 func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 	var lines []lsmProfileLine
+	ovAllowExecSPO := map[string]bool{}
+	for e := range m.OverrideAllowExecs {
+		ovAllowExecSPO[e] = true
+		if gs, gErr := SPOGlob(e); gErr == nil {
+			for _, g := range gs {
+				ovAllowExecSPO[g] = true
+			}
+		}
+	}
 	for i, p := range b.execs {
+		ovTag := ""
+		aaNote := "= Match"
+		if ovAllowExecSPO[p] {
+			ovTag = "allow"
+			aaNote = "≠ Allowed by LSM override (not in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("exec-%d", i),
 			Dimension:       "exec",
 			InSBOB:          true,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      "exec: " + p,
 			AppArmorSyntax:  p + " ix,",
 			SELinuxSyntax:   "—",
 			AppArmorConvert: true,
 			SELinuxConvert:  false,
-			AppArmorMapNote: "= Match",
+			AppArmorMapNote: aaNote,
 			SELinuxMapNote:  "AppArmor-only (exec)",
 		})
 	}
 	for i, p := range m.DenyExecs {
 		aaGlob := renderAppArmorDisplayGlob(p)
+		ovTag := ""
+		aaNote := "≠ Subtracted (default-deny)"
+		if m.OverrideDenyExecs[p] {
+			ovTag = "deny"
+			aaNote = "≠ Blocked by LSM override (in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("sub-exec-%d", i),
 			Dimension:       "exec",
 			InSBOB:          false,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      "exec: " + p,
 			AppArmorSyntax:  aaGlob + " ix,",
 			SELinuxSyntax:   "—",
 			AppArmorConvert: true,
 			SELinuxConvert:  false,
-			AppArmorMapNote: "≠ Subtracted (default-deny)",
+			AppArmorMapNote: aaNote,
 			SELinuxMapNote:  "AppArmor-only (exec)",
 		})
 	}
 	for i, p := range b.libs {
+		ovTag := ""
+		aaNote := "= Match"
+		if m.OverrideAllowFiles[p] {
+			ovTag = "allow"
+			aaNote = "≠ Allowed by LSM override (not in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("lib-%d", i),
 			Dimension:       "file",
 			InSBOB:          true,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      "file: " + p + " [mr]",
 			AppArmorSyntax:  p + " mr,",
 			SELinuxSyntax:   "—",
 			AppArmorConvert: true,
 			SELinuxConvert:  false,
-			AppArmorMapNote: "= Match",
+			AppArmorMapNote: aaNote,
 			SELinuxMapNote:  "AppArmor-only (lib)",
 		})
 	}
 	for i, p := range b.readOnly {
+		ovTag := ""
+		aaNote := "= Match"
+		if m.OverrideAllowFiles[p] {
+			ovTag = "allow"
+			aaNote = "≠ Allowed by LSM override (not in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("ro-%d", i),
 			Dimension:       "file",
 			InSBOB:          true,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      "file: " + p + " [r]",
 			AppArmorSyntax:  p + " r,",
 			SELinuxSyntax:   "—",
 			AppArmorConvert: true,
 			SELinuxConvert:  false,
-			AppArmorMapNote: "= Match",
+			AppArmorMapNote: aaNote,
 			SELinuxMapNote:  "AppArmor-only (path)",
 		})
 	}
 	for i, p := range b.writeOnly {
+		ovTag := ""
+		aaNote := "= Match"
+		if m.OverrideAllowFiles[p] {
+			ovTag = "allow"
+			aaNote = "≠ Allowed by LSM override (not in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("wo-%d", i),
 			Dimension:       "file",
 			InSBOB:          true,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      "file: " + p + " [w]",
 			AppArmorSyntax:  p + " w,",
 			SELinuxSyntax:   "—",
 			AppArmorConvert: true,
 			SELinuxConvert:  false,
-			AppArmorMapNote: "= Match",
+			AppArmorMapNote: aaNote,
 			SELinuxMapNote:  "AppArmor-only (path)",
 		})
 	}
 	for i, p := range b.readWrite {
+		ovTag := ""
+		aaNote := "= Match"
+		if m.OverrideAllowFiles[p] {
+			ovTag = "allow"
+			aaNote = "≠ Allowed by LSM override (not in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("rw-%d", i),
 			Dimension:       "file",
 			InSBOB:          true,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      "file: " + p + " [rw]",
 			AppArmorSyntax:  p + " rw,",
 			SELinuxSyntax:   "—",
 			AppArmorConvert: true,
 			SELinuxConvert:  false,
-			AppArmorMapNote: "= Match",
+			AppArmorMapNote: aaNote,
 			SELinuxMapNote:  "AppArmor-only (path)",
 		})
 	}
 	for i, p := range m.DenyFiles {
 		aaGlob := renderAppArmorDisplayGlob(p)
+		ovTag := ""
+		aaNote := "≠ Subtracted (default-deny)"
+		if m.OverrideDenyFiles[p] {
+			ovTag = "deny"
+			aaNote = "≠ Blocked by LSM override (in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("sub-file-%d", i),
 			Dimension:       "file",
 			InSBOB:          false,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      "file: " + p + " [r]",
 			AppArmorSyntax:  aaGlob + " r,",
 			SELinuxSyntax:   "—",
 			AppArmorConvert: true,
 			SELinuxConvert:  false,
-			AppArmorMapNote: "≠ Subtracted (default-deny)",
+			AppArmorMapNote: aaNote,
 			SELinuxMapNote:  "AppArmor-only (path)",
 		})
 	}
@@ -801,17 +1319,26 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 		if capability2[c] {
 			selCapClass = "capability2"
 		}
+		ovTag := ""
+		aaNote := "= Match"
+		selNote := "= Match"
+		if m.OverrideAllowCaps[c] {
+			ovTag = "allow"
+			aaNote = "≠ Allowed by LSM override (not in SBoB)"
+			selNote = "≠ Allowed by LSM override (not in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("cap-%d", i),
 			Dimension:       "cap",
 			InSBOB:          true,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      "cap: [" + c + "]",
 			AppArmorSyntax:  "capability " + c + ",",
 			SELinuxSyntax:   "(allow process process (" + selCapClass + " (" + c + ")))",
 			AppArmorConvert: true,
 			SELinuxConvert:  true,
-			AppArmorMapNote: "= Match",
-			SELinuxMapNote:  "= Match",
+			AppArmorMapNote: aaNote,
+			SELinuxMapNote:  selNote,
 		})
 	}
 	for i, c := range m.DenyCapabilities {
@@ -819,17 +1346,26 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 		if capability2[c] {
 			selCapClass = "capability2"
 		}
+		ovTag := ""
+		aaNote := "≠ Subtracted"
+		selNote := "≠ Subtracted"
+		if m.OverrideDenyCaps[c] {
+			ovTag = "deny"
+			aaNote = "≠ Blocked by LSM override (in SBoB)"
+			selNote = "≠ Blocked by LSM override (in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("sub-cap-%d", i),
 			Dimension:       "cap",
 			InSBOB:          false,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      "cap: [" + c + "]",
 			AppArmorSyntax:  "capability " + c + ",",
 			SELinuxSyntax:   "(allow process process (" + selCapClass + " (" + c + ")))",
 			AppArmorConvert: true,
 			SELinuxConvert:  true,
-			AppArmorMapNote: "≠ Subtracted",
-			SELinuxMapNote:  "≠ Subtracted",
+			AppArmorMapNote: aaNote,
+			SELinuxMapNote:  selNote,
 		})
 	}
 	for i, p := range m.Listen {
@@ -838,17 +1374,24 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 		if p.Protocol == "udp" {
 			cls = "udp_socket"
 		}
+		ovTag := ""
+		selNote := "= Match"
+		if m.OverrideAllowListen[p] {
+			ovTag = "allow"
+			selNote = "≠ Allowed by LSM override (not in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("listen-%d", i),
 			Dimension:       "port",
 			InSBOB:          true,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      fmt.Sprintf("port: %s listen :%d", p.Protocol, p.Number),
 			AppArmorSyntax:  "network inet " + p.Protocol + ",",
 			SELinuxSyntax:   fmt.Sprintf("(allow process %s (%s (name_bind)))", t, cls),
 			AppArmorConvert: true,
 			SELinuxConvert:  true,
 			AppArmorMapNote: "≠ Coarse (proto-wide)",
-			SELinuxMapNote:  "= Match",
+			SELinuxMapNote:  selNote,
 		})
 	}
 	for i, p := range m.DenyListen {
@@ -857,25 +1400,41 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 		if p.Protocol == "udp" {
 			cls = "udp_socket"
 		}
+		ovTag := ""
+		aaNote := "≠ Subtracted"
+		selNote := "≠ Subtracted"
+		if m.OverrideDenyListen[p] {
+			ovTag = "deny"
+			aaNote = "≠ Blocked by LSM override (in SBoB)"
+			selNote = "≠ Blocked by LSM override (in SBoB)"
+		}
 		lines = append(lines, lsmProfileLine{
 			ID:              fmt.Sprintf("sub-listen-%d", i),
 			Dimension:       "port",
 			InSBOB:          false,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      fmt.Sprintf("port: %s listen :%d", p.Protocol, p.Number),
 			AppArmorSyntax:  "network inet " + p.Protocol + ",",
 			SELinuxSyntax:   fmt.Sprintf("(allow process %s (%s (name_bind)))", t, cls),
 			AppArmorConvert: true,
 			SELinuxConvert:  true,
-			AppArmorMapNote: "≠ Subtracted",
-			SELinuxMapNote:  "≠ Subtracted",
+			AppArmorMapNote: aaNote,
+			SELinuxMapNote:  selNote,
 		})
 	}
 	for i, p := range m.Connect {
+		ovTag := ""
+		selNote := "= Match"
+		if m.OverrideAllowConnect[p] {
+			ovTag = "allow"
+			selNote = "≠ Allowed by LSM override (not in SBoB)"
+		}
 		if p.Protocol != "tcp" {
 			lines = append(lines, lsmProfileLine{
 				ID:              fmt.Sprintf("connect-%d", i),
 				Dimension:       "port",
 				InSBOB:          true,
+				LSMOverride:     ovTag,
 				SBOBSyntax:      fmt.Sprintf("port: %s connect :%d", p.Protocol, p.Number),
 				AppArmorSyntax:  "network inet " + p.Protocol + ",",
 				SELinuxSyntax:   "—",
@@ -891,27 +1450,37 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 			ID:              fmt.Sprintf("connect-%d", i),
 			Dimension:       "port",
 			InSBOB:          true,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      fmt.Sprintf("port: %s connect :%d", p.Protocol, p.Number),
 			AppArmorSyntax:  "network inet tcp,",
 			SELinuxSyntax:   fmt.Sprintf("(allow process %s (tcp_socket (name_connect)))", t),
 			AppArmorConvert: true,
 			SELinuxConvert:  true,
 			AppArmorMapNote: "≠ Coarse (proto-wide)",
-			SELinuxMapNote:  "= Match",
+			SELinuxMapNote:  selNote,
 		})
 	}
 	for i, p := range m.DenyConnect {
+		ovTag := ""
+		aaNote := "≠ Subtracted"
+		selNote := "≠ Subtracted"
+		if m.OverrideDenyConnect[p] {
+			ovTag = "deny"
+			aaNote = "≠ Blocked by LSM override (in SBoB)"
+			selNote = "≠ Blocked by LSM override (in SBoB)"
+		}
 		if p.Protocol != "tcp" {
 			lines = append(lines, lsmProfileLine{
 				ID:              fmt.Sprintf("sub-connect-%d", i),
 				Dimension:       "port",
 				InSBOB:          false,
+				LSMOverride:     ovTag,
 				SBOBSyntax:      fmt.Sprintf("port: %s connect :%d", p.Protocol, p.Number),
 				AppArmorSyntax:  "network inet " + p.Protocol + ",",
 				SELinuxSyntax:   "—",
 				AppArmorConvert: true,
 				SELinuxConvert:  false,
-				AppArmorMapNote: "≠ Subtracted",
+				AppArmorMapNote: aaNote,
 				SELinuxMapNote:  "AppArmor-only (UDP connect)",
 			})
 			continue
@@ -921,13 +1490,14 @@ func buildOverlapLinesJSON(m *Model, b spoBuckets, warnings []string) string {
 			ID:              fmt.Sprintf("sub-connect-%d", i),
 			Dimension:       "port",
 			InSBOB:          false,
+			LSMOverride:     ovTag,
 			SBOBSyntax:      fmt.Sprintf("port: %s connect :%d", p.Protocol, p.Number),
 			AppArmorSyntax:  "network inet tcp,",
 			SELinuxSyntax:   fmt.Sprintf("(allow process %s (tcp_socket (name_connect)))", t),
 			AppArmorConvert: true,
 			SELinuxConvert:  true,
-			AppArmorMapNote: "≠ Subtracted",
-			SELinuxMapNote:  "≠ Subtracted",
+			AppArmorMapNote: aaNote,
+			SELinuxMapNote:  selNote,
 		})
 	}
 	wOut := warnings
@@ -1011,9 +1581,20 @@ func SPOGlob(path string) ([]string, error) {
 }
 
 func spoLiteralOrDynSegment(path, s string) (string, error) {
-	parts := []string{s}
-	if !strings.Contains(s, dynWildcard+dynWildcard) {
-		parts = strings.Split(s, dynWildcard)
+	if s == "**" {
+		return "**", nil
+	}
+	normSeg := s
+	if strings.Contains(normSeg, "?*") || strings.Contains(normSeg, "*") {
+		normSeg = strings.ReplaceAll(normSeg, "?*", dynWildcard)
+		normSeg = strings.ReplaceAll(normSeg, "*", dynWildcard)
+		for strings.Contains(normSeg, dynWildcard+dynWildcard) {
+			normSeg = strings.ReplaceAll(normSeg, dynWildcard+dynWildcard, dynWildcard)
+		}
+	}
+	parts := []string{normSeg}
+	if !strings.Contains(normSeg, dynWildcard+dynWildcard) {
+		parts = strings.Split(normSeg, dynWildcard)
 	}
 	var seg strings.Builder
 	for j, part := range parts {
@@ -1514,10 +2095,20 @@ func parseSBoBVariants(path string) [][]globTok {
 				next = append(next, zero, many)
 			}
 			variants = next
+		case s == "**":
+			variants = appendGlobToksAll(variants, globTok{kind: tokLit, lit: '/'}, globTok{kind: tokSegOne}, globTok{kind: tokAnyStar})
 		default:
-			parts := []string{s}
-			if !strings.Contains(s, dynWildcard+dynWildcard) {
-				parts = strings.Split(s, dynWildcard)
+			normSeg := s
+			if strings.Contains(normSeg, "?*") || strings.Contains(normSeg, "*") {
+				normSeg = strings.ReplaceAll(normSeg, "?*", dynWildcard)
+				normSeg = strings.ReplaceAll(normSeg, "*", dynWildcard)
+				for strings.Contains(normSeg, dynWildcard+dynWildcard) {
+					normSeg = strings.ReplaceAll(normSeg, dynWildcard+dynWildcard, dynWildcard)
+				}
+			}
+			parts := []string{normSeg}
+			if !strings.Contains(normSeg, dynWildcard+dynWildcard) {
+				parts = strings.Split(normSeg, dynWildcard)
 			}
 			segToks := []globTok{{kind: tokLit, lit: '/'}}
 			for j, part := range parts {
