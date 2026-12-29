@@ -28,7 +28,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func buildOrderExportReq(attrs map[string]string) *colmetricspb.ExportMetricsServiceRequest {
@@ -603,5 +605,145 @@ func TestOrderGRPCServer_SELinuxOverlaySubtractOverrideAndIncrementalRollForward
 	cap2Perms, _, _ := unstructured.NestedStringSlice(selObj2.Object, "spec", "allow", "@self", "capability2")
 	if len(tcpPerms2) != 2 || len(cap2Perms) != 1 || cap2Perms[0] != "bpf" {
 		t.Fatalf("expected both [name_bind name_connect] and capability2=[bpf], got ports=%v cap2=%v", tcpPerms2, cap2Perms)
+	}
+}
+
+func TestExecuteOrderRetriesOnOptimisticConcurrencyConflict(t *testing.T) {
+	ctx := context.Background()
+	imgDigest := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "demo"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{
+						"app":        "app",
+						BindingLabel: "app-sbob",
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "app",
+						Image: "busybox:1.36.1@" + imgDigest,
+					}},
+				},
+			},
+		},
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	rpObj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "profiles.sbob/v1beta1",
+			"kind":       "RuntimeProfile",
+			"metadata": map[string]any{
+				"name":      "app-sbob-app",
+				"namespace": "demo",
+				"annotations": map[string]any{
+					conventions.AnnotationManagedBy: conventions.ValueManagedByUser,
+				},
+			},
+			"spec": map[string]any{
+				"execs": []any{map[string]any{"path": "/bin/sh"}},
+			},
+		},
+	}
+
+	k8sClient := fake.NewSimpleClientset(dep, node)
+	dynClient := newFakeDynamic(rpObj)
+	ctrl := NewController(k8sClient, dynClient, config.SPOControllerConfig{
+		Enabled:           true,
+		SPOVersion:        "v1.1.3",
+		ReconcileInterval: time.Minute,
+	}, nil)
+
+	if _, err := ctrl.Step(ctx); err != nil {
+		t.Fatalf("initial Step: %v", err)
+	}
+	aapList, err := dynClient.Resource(AppArmorProfileGVR).List(ctx, metav1.ListOptions{})
+	if err != nil || len(aapList.Items) == 0 {
+		t.Fatalf("expected staged AppArmorProfiles, err=%v count=%d", err, len(aapList.Items))
+	}
+	var complainName string
+	for i := range aapList.Items {
+		name := aapList.Items[i].GetName()
+		if strings.HasSuffix(name, "-c") {
+			complainName = name
+		}
+		nsObj := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "security-profiles-operator.x-k8s.io/v1",
+				"kind":       "SecurityProfileNodeStatus",
+				"metadata": map[string]any{
+					"name":      "ns-" + name,
+					"namespace": "security-profiles-operator",
+					"labels": map[string]any{
+						"spo.x-k8s.io/profile-id": "AppArmorProfile-" + name,
+					},
+				},
+				"spec": map[string]any{
+					"nodeName":    "node-a",
+					"profileName": name,
+				},
+				"status": map[string]any{
+					"status": "Installed",
+				},
+			},
+		}
+		_, _ = dynClient.Resource(NodeStatusGVR).Namespace("security-profiles-operator").Create(ctx, nsObj, metav1.CreateOptions{})
+	}
+	if complainName == "" {
+		t.Fatal("expected staged complain AppArmorProfile")
+	}
+
+	statusConflicts := 0
+	updateConflicts := 0
+	dynClient.PrependReactor("update", "apparmorattachments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "status" {
+			if statusConflicts == 0 {
+				statusConflicts++
+				return true, nil, apierrors.NewConflict(AppArmorAttachmentGVR.GroupResource(), "app-app", apierrors.NewResourceExpired("stale status"))
+			}
+			return false, nil, nil
+		}
+		if updateConflicts == 0 {
+			updateConflicts++
+			return true, nil, apierrors.NewConflict(AppArmorAttachmentGVR.GroupResource(), "app-app", apierrors.NewResourceExpired("stale spec"))
+		}
+		return false, nil, nil
+	})
+
+	if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+		Op:               "switch_mode",
+		Namespace:        "demo",
+		WorkloadKind:     "Deployment",
+		WorkloadName:     "app",
+		Container:        "app",
+		Mode:             "Complain",
+		LocalhostProfile: complainName,
+	}); err != nil {
+		t.Fatalf("switch_mode failed despite conflict retry: %v", err)
+	}
+	if statusConflicts != 1 {
+		t.Fatalf("expected 1 injected status conflict, got %d", statusConflicts)
+	}
+
+	if err := ctrl.ExecuteOrder(ctx, LSMOrder{
+		Op:           "apply_overlay",
+		Namespace:    "demo",
+		WorkloadKind: "Deployment",
+		WorkloadName: "app",
+		Container:    "app",
+		OverlayYAML:  "spec:\n  execs:\n    - path: /bin/cat\n",
+	}); err != nil {
+		t.Fatalf("apply_overlay failed despite conflict retry: %v", err)
+	}
+	if updateConflicts != 1 {
+		t.Fatalf("expected 1 injected attachment update conflict, got %d", updateConflicts)
 	}
 }
