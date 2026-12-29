@@ -446,37 +446,48 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 		actor = "pixie-ui"
 	}
 	attClient := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns)
-	existing, gErr := attClient.Get(ctx, attName, metav1.GetOptions{})
-	if apierrors.IsNotFound(gErr) {
-		u := &unstructured.Unstructured{
-			Object: map[string]any{
-				"apiVersion": AppArmorAttachmentGVR.Group + "/" + AppArmorAttachmentGVR.Version,
-				"kind":       "AppArmorAttachment",
-				"metadata": map[string]any{
-					"name":      attName,
-					"namespace": ns,
-					"annotations": map[string]any{
-						AnnotationRequested: actor,
+	for attempt := 0; attempt < 4; attempt++ {
+		desiredSpec := make(map[string]any, len(specMap))
+		for k, v := range specMap {
+			desiredSpec[k] = v
+		}
+		existing, gErr := attClient.Get(ctx, attName, metav1.GetOptions{})
+		if apierrors.IsNotFound(gErr) {
+			u := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": AppArmorAttachmentGVR.Group + "/" + AppArmorAttachmentGVR.Version,
+					"kind":       "AppArmorAttachment",
+					"metadata": map[string]any{
+						"name":      attName,
+						"namespace": ns,
+						"annotations": map[string]any{
+							AnnotationRequested: actor,
+						},
 					},
+					"spec": desiredSpec,
 				},
-				"spec": specMap,
-			},
+			}
+			_, cErr := attClient.Create(ctx, u, metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(cErr) && attempt < 3 {
+				continue
+			}
+			if cErr != nil {
+				return status.Errorf(codes.Internal, "creating AppArmorAttachment %s/%s: %v", ns, attName, cErr)
+			}
+			break
 		}
-		if _, cErr := attClient.Create(ctx, u, metav1.CreateOptions{}); cErr != nil {
-			return status.Errorf(codes.Internal, "creating AppArmorAttachment %s/%s: %v", ns, attName, cErr)
+		if gErr != nil {
+			return status.Errorf(codes.Internal, "getting AppArmorAttachment %s/%s: %v", ns, attName, gErr)
 		}
-	} else if gErr != nil {
-		return status.Errorf(codes.Internal, "getting AppArmorAttachment %s/%s: %v", ns, attName, gErr)
-	} else {
 		cp := existing.DeepCopy()
-		if _, hasSum := specMap["expectedSpecChecksum"]; !hasSum {
+		if _, hasSum := desiredSpec["expectedSpecChecksum"]; !hasSum {
 			if prevSum, _, _ := unstructured.NestedString(existing.Object, "spec", "expectedSpecChecksum"); prevSum != "" {
-				specMap["expectedSpecChecksum"] = prevSum
+				desiredSpec["expectedSpecChecksum"] = prevSum
 			}
 		}
-		if _, hasImg := specMap["expectedImageDigest"]; !hasImg {
+		if _, hasImg := desiredSpec["expectedImageDigest"]; !hasImg {
 			if prevImg, _, _ := unstructured.NestedString(existing.Object, "spec", "expectedImageDigest"); prevImg != "" {
-				specMap["expectedImageDigest"] = prevImg
+				desiredSpec["expectedImageDigest"] = prevImg
 			}
 		}
 		ann := cp.GetAnnotations()
@@ -485,10 +496,15 @@ func (c *Controller) executeSwitchModeOrder(ctx context.Context, ns string, ord 
 		}
 		ann[AnnotationRequested] = actor
 		cp.SetAnnotations(ann)
-		cp.Object["spec"] = specMap
-		if _, uErr := attClient.Update(ctx, cp, metav1.UpdateOptions{}); uErr != nil {
+		cp.Object["spec"] = desiredSpec
+		_, uErr := attClient.Update(ctx, cp, metav1.UpdateOptions{})
+		if apierrors.IsConflict(uErr) && attempt < 3 {
+			continue
+		}
+		if uErr != nil {
 			return status.Errorf(codes.Internal, "updating AppArmorAttachment %s/%s: %v", ns, attName, uErr)
 		}
+		break
 	}
 
 	// Ensure the target workload's SPO profile is staged before reconciling the attachment, without blocking on full-cluster Step().
@@ -588,35 +604,42 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 		actor = "pixie-ui"
 	}
 
-	existing, gErr := rpClient.Get(ctx, overlayName, metav1.GetOptions{})
-	if apierrors.IsNotFound(gErr) {
-		u := &unstructured.Unstructured{
-			Object: map[string]any{
-				"apiVersion": RuntimeProfileGVR.Group + "/" + RuntimeProfileGVR.Version,
-				"kind":       "RuntimeProfile",
-				"metadata": map[string]any{
-					"name":      overlayName,
-					"namespace": ns,
-					"labels": map[string]any{
-						conventions.LabelFragmentClass: conventions.ValueFragmentClassOverlay,
+	for attempt := 0; attempt < 4; attempt++ {
+		existing, gErr := rpClient.Get(ctx, overlayName, metav1.GetOptions{})
+		if apierrors.IsNotFound(gErr) {
+			u := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": RuntimeProfileGVR.Group + "/" + RuntimeProfileGVR.Version,
+					"kind":       "RuntimeProfile",
+					"metadata": map[string]any{
+						"name":      overlayName,
+						"namespace": ns,
+						"labels": map[string]any{
+							conventions.LabelFragmentClass: conventions.ValueFragmentClassOverlay,
+						},
+						"annotations": map[string]any{
+							conventions.AnnotationManagedBy: conventions.ValueManagedByUser,
+							AnnotationRequested:             actor,
+						},
 					},
-					"annotations": map[string]any{
-						conventions.AnnotationManagedBy: conventions.ValueManagedByUser,
-						AnnotationRequested:             actor,
-					},
+					"spec": specObj,
 				},
-				"spec": specObj,
-			},
+			}
+			if _, err := parseRuntimeProfileUnstructured(u); err != nil {
+				return status.Errorf(codes.InvalidArgument, "validating overlay RuntimeProfile: %v", err)
+			}
+			_, cErr := rpClient.Create(ctx, u, metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(cErr) && attempt < 3 {
+				continue
+			}
+			if cErr != nil {
+				return status.Errorf(codes.Internal, "creating overlay RuntimeProfile %s/%s: %v", ns, overlayName, cErr)
+			}
+			break
 		}
-		if _, err := parseRuntimeProfileUnstructured(u); err != nil {
-			return status.Errorf(codes.InvalidArgument, "validating overlay RuntimeProfile: %v", err)
+		if gErr != nil {
+			return status.Errorf(codes.Internal, "getting overlay RuntimeProfile %s/%s: %v", ns, overlayName, gErr)
 		}
-		if _, cErr := rpClient.Create(ctx, u, metav1.CreateOptions{}); cErr != nil {
-			return status.Errorf(codes.Internal, "creating overlay RuntimeProfile %s/%s: %v", ns, overlayName, cErr)
-		}
-	} else if gErr != nil {
-		return status.Errorf(codes.Internal, "getting overlay RuntimeProfile %s/%s: %v", ns, overlayName, gErr)
-	} else {
 		deltaU := &unstructured.Unstructured{
 			Object: map[string]any{
 				"apiVersion": RuntimeProfileGVR.Group + "/" + RuntimeProfileGVR.Version,
@@ -660,9 +683,14 @@ func (c *Controller) executeApplyOverlayOrder(ctx context.Context, ns string, or
 		if _, err := parseRuntimeProfileUnstructured(cp); err != nil {
 			return status.Errorf(codes.InvalidArgument, "validating updated overlay RuntimeProfile: %v", err)
 		}
-		if _, uErr := rpClient.Update(ctx, cp, metav1.UpdateOptions{}); uErr != nil {
+		_, uErr := rpClient.Update(ctx, cp, metav1.UpdateOptions{})
+		if apierrors.IsConflict(uErr) && attempt < 3 {
+			continue
+		}
+		if uErr != nil {
 			return status.Errorf(codes.Internal, "updating overlay RuntimeProfile %s/%s: %v", ns, overlayName, uErr)
 		}
+		break
 	}
 
 	if sErr := c.stageSingleWorkload(ctx, ns, ord.WorkloadKind, wlName, ctr); sErr != nil {
@@ -765,22 +793,47 @@ func (c *Controller) rollForwardExistingAttachment(ctx context.Context, ns, wlNa
 		return nil
 	}
 
-	cp := attObj.DeepCopy()
-	specMap, _ := cp.Object["spec"].(map[string]any)
-	if specMap == nil {
-		specMap = map[string]any{}
-	}
-	specMap["localhostProfile"] = newProf
-	specMap["expectedSpecChecksum"] = id.SpecSHA256
-	cp.Object["spec"] = specMap
-	ann := cp.GetAnnotations()
-	if ann == nil {
-		ann = map[string]string{}
-	}
-	ann[AnnotationRequested] = actor
-	cp.SetAnnotations(ann)
-	if _, uErr := attClient.Update(ctx, cp, metav1.UpdateOptions{}); uErr != nil {
-		return uErr
+	curObj := attObj
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			fresh, gErr := attClient.Get(ctx, attName, metav1.GetOptions{})
+			if apierrors.IsNotFound(gErr) {
+				return nil
+			}
+			if gErr != nil {
+				return gErr
+			}
+			curSpec, pErr := parseAttachmentSpec(fresh)
+			if pErr != nil || curSpec.Mode == "" || curSpec.Mode == "Off" {
+				return nil
+			}
+			if curSpec.LocalhostProfile == newProf && (curSpec.ExpectedSpecChecksum == "" || curSpec.ExpectedSpecChecksum == id.SpecSHA256) {
+				return nil
+			}
+			curObj = fresh
+		}
+		cp := curObj.DeepCopy()
+		specMap, _ := cp.Object["spec"].(map[string]any)
+		if specMap == nil {
+			specMap = map[string]any{}
+		}
+		specMap["localhostProfile"] = newProf
+		specMap["expectedSpecChecksum"] = id.SpecSHA256
+		cp.Object["spec"] = specMap
+		ann := cp.GetAnnotations()
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		ann[AnnotationRequested] = actor
+		cp.SetAnnotations(ann)
+		_, uErr := attClient.Update(ctx, cp, metav1.UpdateOptions{})
+		if apierrors.IsConflict(uErr) && attempt < 3 {
+			continue
+		}
+		if uErr != nil {
+			return uErr
+		}
+		break
 	}
 
 	// Single quick targeted attachment reconcile in case spod already marked the new profile Installed; otherwise followup reconcile applies it.

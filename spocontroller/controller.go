@@ -1317,35 +1317,47 @@ func (c *Controller) ensureSPOProfileCR(
 	desired *unstructured.Unstructured,
 	managedSpecKeys []string,
 ) error {
-	existing, err := c.dyn.Resource(gvr).Get(ctx, crName, metav1.GetOptions{})
-	if err == nil {
-		if cErr := CheckProfileCollision(target, crName, existing.GetAnnotations()); cErr != nil {
-			return cErr
-		}
-		existingSpec, _ := existing.Object["spec"].(map[string]any)
-		desiredSpec, _ := desired.Object["spec"].(map[string]any)
-		mergedSpec, specDiff := mergeManagedSpecFields(existingSpec, desiredSpec, managedSpecKeys)
-		mergedAnn, annChanged := mergeDesiredStringMap(existing.GetAnnotations(), desired.GetAnnotations())
-		mergedLbl, lblChanged := mergeDesiredStringMap(existing.GetLabels(), desired.GetLabels())
-		if !specDiff && !annChanged && !lblChanged {
+	for attempt := 0; attempt < 4; attempt++ {
+		existing, err := c.dyn.Resource(gvr).Get(ctx, crName, metav1.GetOptions{})
+		if err == nil {
+			if cErr := CheckProfileCollision(target, crName, existing.GetAnnotations()); cErr != nil {
+				return cErr
+			}
+			existingSpec, _ := existing.Object["spec"].(map[string]any)
+			desiredSpec, _ := desired.Object["spec"].(map[string]any)
+			mergedSpec, specDiff := mergeManagedSpecFields(existingSpec, desiredSpec, managedSpecKeys)
+			mergedAnn, annChanged := mergeDesiredStringMap(existing.GetAnnotations(), desired.GetAnnotations())
+			mergedLbl, lblChanged := mergeDesiredStringMap(existing.GetLabels(), desired.GetLabels())
+			if !specDiff && !annChanged && !lblChanged {
+				return nil
+			}
+			cp := existing.DeepCopy()
+			cp.Object["spec"] = mergedSpec
+			cp.SetAnnotations(mergedAnn)
+			cp.SetLabels(mergedLbl)
+			_, uErr := c.dyn.Resource(gvr).Update(ctx, cp, metav1.UpdateOptions{})
+			if apierrors.IsConflict(uErr) && attempt < 3 {
+				continue
+			}
+			if uErr != nil {
+				return fmt.Errorf("updating %s %s: %w", kindLabel, crName, uErr)
+			}
 			return nil
 		}
-		cp := existing.DeepCopy()
-		cp.Object["spec"] = mergedSpec
-		cp.SetAnnotations(mergedAnn)
-		cp.SetLabels(mergedLbl)
-		_, uErr := c.dyn.Resource(gvr).Update(ctx, cp, metav1.UpdateOptions{})
-		if uErr != nil {
-			return fmt.Errorf("updating %s %s: %w", kindLabel, crName, uErr)
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("getting %s %s: %w", kindLabel, crName, err)
+		}
+		_, err = c.dyn.Resource(gvr).Create(ctx, desired, metav1.CreateOptions{})
+		if apierrors.IsAlreadyExists(err) {
+			if attempt < 3 {
+				continue
+			}
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("creating %s %s: %w", kindLabel, crName, err)
 		}
 		return nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("getting %s %s: %w", kindLabel, crName, err)
-	}
-	_, err = c.dyn.Resource(gvr).Create(ctx, desired, metav1.CreateOptions{})
-	if err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("creating %s %s: %w", kindLabel, crName, err)
 	}
 	return nil
 }
@@ -1992,42 +2004,61 @@ func blockedOutcome(ns, name, msg string) AttachmentOutcome {
 }
 
 func (c *Controller) writeAttachmentStatus(ctx context.Context, obj *unstructured.Unstructured, out AttachmentOutcome) error {
-	curPhase, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
-	curProf, _, _ := unstructured.NestedString(obj.Object, "status", "appliedProfile")
-	curMode, _, _ := unstructured.NestedString(obj.Object, "status", "appliedMode")
-	curDigest, _, _ := unstructured.NestedString(obj.Object, "status", "verifiedImageDigest")
-	curSpecSum, _, _ := unstructured.NestedString(obj.Object, "status", "verifiedSpecChecksum")
-	curMsg, _, _ := unstructured.NestedString(obj.Object, "status", "message")
-	curGen, _, _ := unstructured.NestedInt64(obj.Object, "status", "observedGeneration")
-	gen := obj.GetGeneration()
-	if curPhase == out.Phase &&
-		curProf == out.AppliedProfile &&
-		curMode == out.AppliedMode &&
-		curDigest == out.VerifiedImageDigest &&
-		curSpecSum == out.VerifiedSpecChecksum &&
-		curMsg == out.Message &&
-		curGen == gen {
-		return nil
-	}
-	cp := obj.DeepCopy()
-	statusMap := map[string]any{
-		"observedGeneration":   gen,
-		"phase":                out.Phase,
-		"appliedMode":          out.AppliedMode,
-		"appliedProfile":       out.AppliedProfile,
-		"verifiedImageDigest":  out.VerifiedImageDigest,
-		"verifiedSpecChecksum": out.VerifiedSpecChecksum,
-		"message":              out.Message,
-		"lastTransitionTime":   c.now().UTC().Format(time.RFC3339),
-	}
-	if err := unstructured.SetNestedMap(cp.Object, statusMap, "status"); err != nil {
+	cur := obj
+	ns := obj.GetNamespace()
+	name := obj.GetName()
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			fresh, gErr := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+			if apierrors.IsNotFound(gErr) {
+				return nil
+			}
+			if gErr != nil {
+				return gErr
+			}
+			cur = fresh
+		}
+		curPhase, _, _ := unstructured.NestedString(cur.Object, "status", "phase")
+		curProf, _, _ := unstructured.NestedString(cur.Object, "status", "appliedProfile")
+		curMode, _, _ := unstructured.NestedString(cur.Object, "status", "appliedMode")
+		curDigest, _, _ := unstructured.NestedString(cur.Object, "status", "verifiedImageDigest")
+		curSpecSum, _, _ := unstructured.NestedString(cur.Object, "status", "verifiedSpecChecksum")
+		curMsg, _, _ := unstructured.NestedString(cur.Object, "status", "message")
+		curGen, _, _ := unstructured.NestedInt64(cur.Object, "status", "observedGeneration")
+		gen := cur.GetGeneration()
+		if curPhase == out.Phase &&
+			curProf == out.AppliedProfile &&
+			curMode == out.AppliedMode &&
+			curDigest == out.VerifiedImageDigest &&
+			curSpecSum == out.VerifiedSpecChecksum &&
+			curMsg == out.Message &&
+			curGen == gen {
+			return nil
+		}
+		cp := cur.DeepCopy()
+		statusMap := map[string]any{
+			"observedGeneration":   gen,
+			"phase":                out.Phase,
+			"appliedMode":          out.AppliedMode,
+			"appliedProfile":       out.AppliedProfile,
+			"verifiedImageDigest":  out.VerifiedImageDigest,
+			"verifiedSpecChecksum": out.VerifiedSpecChecksum,
+			"message":              out.Message,
+			"lastTransitionTime":   c.now().UTC().Format(time.RFC3339),
+		}
+		if err := unstructured.SetNestedMap(cp.Object, statusMap, "status"); err != nil {
+			return err
+		}
+		_, err := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(cp.GetNamespace()).UpdateStatus(ctx, cp, metav1.UpdateOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if apierrors.IsConflict(err) && attempt < 3 {
+			continue
+		}
 		return err
 	}
-	_, err := c.dyn.Resource(AppArmorAttachmentGVR).Namespace(cp.GetNamespace()).UpdateStatus(ctx, cp, metav1.UpdateOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	return err
+	return nil
 }
 
 func (c *Controller) cleanupUnusedProfiles(ctx context.Context, hasAA, hasSel bool, keep map[string]bool) (int, error) {
