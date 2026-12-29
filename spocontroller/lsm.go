@@ -395,6 +395,18 @@ func ApplyLSMOverride(base *Model, ov *LSMOverrideSpec) *Model {
 		OverrideDenyConnect:  map[Port]bool{},
 	}
 
+	sameSPOGlob := func(a, b string) bool {
+		if a == b {
+			return true
+		}
+		ga, errA := SPOGlob(a)
+		gb, errB := SPOGlob(b)
+		if errA != nil || errB != nil || len(ga) == 0 || len(gb) == 0 {
+			return false
+		}
+		return slices.Equal(ga, gb)
+	}
+
 	baseExecSet := map[string]bool{}
 	execSet := map[string]bool{}
 	for _, p := range base.Execs {
@@ -408,9 +420,17 @@ func ApplyLSMOverride(base *Model, ov *LSMOverrideSpec) *Model {
 	for _, p := range ov.DenyExecs {
 		p = strings.TrimSpace(p)
 		if strings.HasPrefix(p, "/") {
-			delete(execSet, p)
+			matchedBase := false
+			for existing := range execSet {
+				if sameSPOGlob(existing, p) {
+					delete(execSet, existing)
+					if baseExecSet[existing] {
+						matchedBase = true
+					}
+				}
+			}
 			denyExecSet[p] = true
-			if baseExecSet[p] {
+			if matchedBase || baseExecSet[p] {
 				m.OverrideDenyExecs[p] = true
 			}
 		}
@@ -419,7 +439,11 @@ func ApplyLSMOverride(base *Model, ov *LSMOverrideSpec) *Model {
 		p = strings.TrimSpace(p)
 		if strings.HasPrefix(p, "/") {
 			execSet[p] = true
-			delete(denyExecSet, p)
+			for existing := range denyExecSet {
+				if sameSPOGlob(existing, p) {
+					delete(denyExecSet, existing)
+				}
+			}
 			if !baseExecSet[p] {
 				m.OverrideAllowExecs[p] = true
 			}
@@ -442,9 +466,17 @@ func ApplyLSMOverride(base *Model, ov *LSMOverrideSpec) *Model {
 	for _, p := range ov.DenyFiles {
 		p = strings.TrimSpace(p)
 		if strings.HasPrefix(p, "/") {
-			delete(fileMap, p)
+			matchedBase := false
+			for existing := range fileMap {
+				if sameSPOGlob(existing, p) {
+					delete(fileMap, existing)
+					if _, had := baseFileMap[existing]; had {
+						matchedBase = true
+					}
+				}
+			}
 			denyFileSet[p] = true
-			if _, had := baseFileMap[p]; had {
+			if matchedBase {
 				m.OverrideDenyFiles[p] = true
 			}
 		}
