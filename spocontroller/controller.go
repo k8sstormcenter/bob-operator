@@ -125,6 +125,7 @@ type Controller struct {
 	skipNamespace func(string) bool
 	now           func() time.Time
 	stepMu        sync.Mutex
+	followupCh    chan struct{}
 }
 
 func NewController(
@@ -145,6 +146,17 @@ func NewController(
 		cfg:           cfg,
 		skipNamespace: skipNamespace,
 		now:           time.Now,
+		followupCh:    make(chan struct{}, 1),
+	}
+}
+
+func (c *Controller) NotifyFollowup() {
+	if c == nil || c.followupCh == nil {
+		return
+	}
+	select {
+	case c.followupCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -163,8 +175,36 @@ func (c *Controller) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.followupCh:
+			c.runFollowupTicks(ctx)
 		case <-ticker.C:
 			c.runTick(ctx)
+		}
+	}
+}
+
+func (c *Controller) runFollowupTicks(ctx context.Context) {
+	for _, wait := range []time.Duration{1500 * time.Millisecond, 2000 * time.Millisecond, 3000 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		tickCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		res, err := c.Step(tickCtx)
+		cancel()
+		if err != nil {
+			continue
+		}
+		allApplied := len(res.Attachments) > 0
+		for _, att := range res.Attachments {
+			if att.Phase != "Applied" {
+				allApplied = false
+				break
+			}
+		}
+		if allApplied {
+			return
 		}
 	}
 }
@@ -758,11 +798,200 @@ func (c *Controller) resolveContainerProfile(ctx context.Context, wl boundWorklo
 		if err != nil {
 			return nil, nil, "", err
 		}
-		merged := mergeRuntimeFragments([]*sbob.RuntimeProfile{base, hydratedOv}, sourceName, wl.ns)
+		baseClean := stripOverlayAllowedFromSubtract(base, hydratedOv)
+		merged := mergeRuntimeFragments([]*sbob.RuntimeProfile{baseClean, hydratedOv}, sourceName, wl.ns)
 		base = merged
 		subtractOverlay = hydratedOv
 	}
 	return base, subtractOverlay, sourceName, nil
+}
+
+func stripOverlayAllowedFromSubtract(base, ov *sbob.RuntimeProfile) *sbob.RuntimeProfile {
+	if base == nil || base.Spec.Subtract == nil || ov == nil {
+		return base
+	}
+	allowExecs := map[string]bool{}
+	for _, e := range ov.Spec.Execs {
+		if e.Path != "" {
+			allowExecs[e.Path] = true
+		}
+		if len(e.Args) > 0 && strings.HasPrefix(e.Args[0], "/") {
+			allowExecs[e.Args[0]] = true
+		}
+	}
+	allowOpens := map[string]bool{}
+	for _, o := range ov.Spec.Opens {
+		if o.Path != "" {
+			allowOpens[o.Path] = true
+		}
+	}
+	allowCaps := map[string]bool{}
+	for _, capStr := range ov.Spec.Capabilities {
+		if norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(capStr)), "cap_"); norm != "" {
+			allowCaps[norm] = true
+		}
+	}
+	allowListen := map[Port]bool{}
+	for _, p := range collectPorts(ov.Spec.Ingress) {
+		allowListen[p] = true
+	}
+	allowConnect := map[Port]bool{}
+	for _, p := range collectPorts(ov.Spec.Egress) {
+		allowConnect[p] = true
+	}
+	if len(allowExecs) == 0 && len(allowOpens) == 0 && len(allowCaps) == 0 && len(allowListen) == 0 && len(allowConnect) == 0 {
+		return base
+	}
+	cp := base.Clone()
+	sub := cp.Spec.Subtract
+	if len(allowExecs) > 0 && len(sub.Execs) > 0 {
+		kept := sub.Execs[:0]
+		for _, e := range sub.Execs {
+			if !allowExecs[e.Path] {
+				kept = append(kept, e)
+			}
+		}
+		sub.Execs = kept
+	}
+	if len(allowOpens) > 0 && len(sub.Opens) > 0 {
+		kept := sub.Opens[:0]
+		for _, o := range sub.Opens {
+			if !allowOpens[o.Path] {
+				kept = append(kept, o)
+			}
+		}
+		sub.Opens = kept
+	}
+	if len(allowCaps) > 0 && len(sub.Capabilities) > 0 {
+		kept := sub.Capabilities[:0]
+		for _, capStr := range sub.Capabilities {
+			norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(capStr)), "cap_")
+			if !allowCaps[norm] {
+				kept = append(kept, capStr)
+			}
+		}
+		sub.Capabilities = kept
+	}
+	if len(allowListen) > 0 && len(sub.Ingress) > 0 {
+		sub.Ingress = stripPortsFromNeighbors(sub.Ingress, allowListen)
+	}
+	if len(allowConnect) > 0 && len(sub.Egress) > 0 {
+		sub.Egress = stripPortsFromNeighbors(sub.Egress, allowConnect)
+	}
+	return cp
+}
+
+func stripSubtractedFromAllows(prev, delta *sbob.RuntimeProfile) *sbob.RuntimeProfile {
+	if prev == nil || delta == nil || delta.Spec.Subtract == nil {
+		return prev
+	}
+	sub := delta.Spec.Subtract
+	denyExecs := map[string]bool{}
+	for _, e := range sub.Execs {
+		if e.Path != "" {
+			denyExecs[e.Path] = true
+		}
+	}
+	denyOpens := map[string]bool{}
+	for _, o := range sub.Opens {
+		if o.Path != "" {
+			denyOpens[o.Path] = true
+		}
+	}
+	denyCaps := map[string]bool{}
+	for _, capStr := range sub.Capabilities {
+		if norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(capStr)), "cap_"); norm != "" {
+			denyCaps[norm] = true
+		}
+	}
+	denyListen := map[Port]bool{}
+	for _, p := range collectPorts(sub.Ingress) {
+		denyListen[p] = true
+	}
+	denyConnect := map[Port]bool{}
+	for _, p := range collectPorts(sub.Egress) {
+		denyConnect[p] = true
+	}
+	if len(denyExecs) == 0 && len(denyOpens) == 0 && len(denyCaps) == 0 && len(denyListen) == 0 && len(denyConnect) == 0 {
+		return prev
+	}
+	cp := prev.Clone()
+	if len(denyExecs) > 0 && len(cp.Spec.Execs) > 0 {
+		kept := cp.Spec.Execs[:0]
+		for _, e := range cp.Spec.Execs {
+			if !denyExecs[e.Path] {
+				kept = append(kept, e)
+			}
+		}
+		cp.Spec.Execs = kept
+	}
+	if len(denyOpens) > 0 && len(cp.Spec.Opens) > 0 {
+		kept := cp.Spec.Opens[:0]
+		for _, o := range cp.Spec.Opens {
+			if !denyOpens[o.Path] {
+				kept = append(kept, o)
+			}
+		}
+		cp.Spec.Opens = kept
+	}
+	if len(denyCaps) > 0 && len(cp.Spec.Capabilities) > 0 {
+		kept := cp.Spec.Capabilities[:0]
+		for _, capStr := range cp.Spec.Capabilities {
+			norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(capStr)), "cap_")
+			if !denyCaps[norm] {
+				kept = append(kept, capStr)
+			}
+		}
+		cp.Spec.Capabilities = kept
+	}
+	if len(denyListen) > 0 && len(cp.Spec.Ingress) > 0 {
+		cp.Spec.Ingress = stripPortsFromNeighbors(cp.Spec.Ingress, denyListen)
+	}
+	if len(denyConnect) > 0 && len(cp.Spec.Egress) > 0 {
+		cp.Spec.Egress = stripPortsFromNeighbors(cp.Spec.Egress, denyConnect)
+	}
+	return cp
+}
+
+func stripPortsFromNeighbors(neighbors []sbob.NetworkNeighbor, drop map[Port]bool) []sbob.NetworkNeighbor {
+	var out []sbob.NetworkNeighbor
+	for _, n := range neighbors {
+		if len(n.Ports) == 0 {
+			out = append(out, n)
+			continue
+		}
+		var keptPorts []sbob.NetworkPort
+		for _, np := range n.Ports {
+			if np.Port == nil {
+				keptPorts = append(keptPorts, np)
+				continue
+			}
+			proto := strings.ToLower(np.Protocol)
+			if proto == "" {
+				proto = "tcp"
+			}
+			if !drop[Port{Protocol: proto, Number: *np.Port}] {
+				keptPorts = append(keptPorts, np)
+			}
+		}
+		if len(keptPorts) > 0 {
+			nc := n.Clone()
+			nc.Ports = keptPorts
+			out = append(out, nc)
+		}
+	}
+	return out
+}
+
+func mergeOverlayDelta(prev, delta *sbob.RuntimeProfile) *sbob.RuntimeProfile {
+	if prev == nil {
+		return delta
+	}
+	if delta == nil {
+		return prev
+	}
+	cleaned := stripSubtractedFromAllows(stripOverlayAllowedFromSubtract(prev, delta), delta)
+	return mergeRuntimeFragments([]*sbob.RuntimeProfile{cleaned, delta}, prev.Metadata.Name, prev.Metadata.Namespace)
 }
 
 func mergeRuntimeFragments(frags []*sbob.RuntimeProfile, name, ns string) *sbob.RuntimeProfile {

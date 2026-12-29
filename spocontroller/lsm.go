@@ -378,7 +378,19 @@ func ComputeSpecSHA256(m *Model) (string, error) {
 		return "", err
 	}
 	abs := buildSPOAbstract(m, buckets)
-	raw, err := json.Marshal(abs)
+	var payload any = abs
+	if len(m.Listen) > 0 || len(m.Connect) > 0 {
+		payload = struct {
+			spoAbstract
+			Listen  []Port `json:"listen,omitempty"`
+			Connect []Port `json:"connect,omitempty"`
+		}{
+			spoAbstract: abs,
+			Listen:      m.Listen,
+			Connect:     m.Connect,
+		}
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}

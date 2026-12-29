@@ -40,6 +40,8 @@ import (
 	"github.com/kubescape/operator/watcher"
 	kssc "github.com/kubescape/storage/pkg/generated/clientset/versioned"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 )
 
@@ -188,9 +190,26 @@ func main() {
 	spoConfig := operatorConfig.SPOControllerConfig()
 	var spoCtrl *spocontroller.Controller
 	if spoConfig.Enabled && k8sApi.DynamicClient != nil {
+		spoK8s := k8sApi.KubernetesClient
+		spoDyn := k8sApi.DynamicClient
+		if k8sApi.K8SConfig != nil {
+			spoRestCfg := restclient.CopyConfig(k8sApi.K8SConfig)
+			spoRestCfg.QPS = 50
+			spoRestCfg.Burst = 100
+			spoRestCfg.Timeout = 15 * time.Second
+			if kClient, kErr := kubernetes.NewForConfig(spoRestCfg); kErr == nil {
+				spoK8s = kClient
+			}
+			if dClient, dErr := dynamic.NewForConfig(spoRestCfg); dErr == nil {
+				spoDyn = dClient
+			}
+		}
+		if spoConfig.ReconcileInterval <= 0 || spoConfig.ReconcileInterval > 5*time.Second {
+			spoConfig.ReconcileInterval = 5 * time.Second
+		}
 		spoCtrl = spocontroller.NewController(
-			k8sApi.KubernetesClient,
-			k8sApi.DynamicClient,
+			spoK8s,
+			spoDyn,
 			spoConfig,
 			operatorConfig.SkipNamespace,
 		)
